@@ -8,6 +8,11 @@
 
 #include "ItlCountedCopy.hpp"
 #include "AirportItlwmV2.hpp"
+#ifdef AIRPORT_WCL
+#include <IOKit/pwr_mgt/RootDomain.h>
+#endif
+#include <AWDLElection.hpp>
+#include <ItlInfraReport.hpp>
 
 // Build marker shown as ItlwmAWDLInterfaceBuild; tools/build.py sets it per macOS target.
 #ifndef ITL_FORBIDDEN_BUILD
@@ -31,9 +36,30 @@ volatile uint32_t itlAWDLRxParseBad, itlAWDLRxNotOurs, itlAWDLRxSelf, itlAWDLRxA
 // Frames whose two per-frame AWDL bytes weren't macOS's defaults (3, 4), and the last such pair. They used to be
 // dropped as unparseable.
 volatile uint32_t itlAWDLRxMetaOther, itlAWDLRxMetaLast;
-// ItlIwx.cpp: itlawdlsched=<bits>; 0x1 scheduler set (experimental, off by default), 0x2 diagnostics.
+// ItlIwx.cpp: itlawdlsched=<bits>; 0x1 scheduler set (on by default with the tested set), 0x2 diagnostics.
 extern bool itlResFlag(const char *name, uint32_t bit);
 volatile uint32_t itlAWDLPlanVersion;
+// read by ItlIwx's follower: macOS's election result from setAWDL_ELECTION_PARAMS and setAWDL_AWDL_ADVERTISERS
+// (ItlAWDL::MacOSElectionChoice). itlAWDLMacChoiceVersion is odd while the copy is written, as the plan's.
+ItlAWDL::MacOSElectionChoice itlAWDLMacChoice;
+volatile uint32_t itlAWDLMacChoiceVersion;
+volatile uint32_t itlAWDLMacChoiceParams, itlAWDLMacChoiceAdvertisers, itlAWDLMacChoiceRejected;
+static ItlAWDL::MacOSElectionChoice itlAWDLMacChoiceWork;   // the writer's copy (IO80211's ioctls are serialised)
+static uint64_t itlAWDLMacChoiceNowUS()
+{
+    uint64_t uptime, ns;
+    clock_get_uptime(&uptime);
+    absolutetime_to_nanoseconds(uptime, &ns);
+    return ns / 1000;
+}
+static void itlAWDLMacChoicePublish()
+{
+    ++itlAWDLMacChoiceVersion;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    memcpy(&itlAWDLMacChoice, &itlAWDLMacChoiceWork, sizeof(itlAWDLMacChoice));
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    ++itlAWDLMacChoiceVersion;
+}
 // ItlIwx.cpp -itlschedmacchan: macOS's AWDL secondary master channel (0 = not set yet).
 volatile uint32_t itlAWDLReqSecondaryMaster;
 // -itlawdlumi, ItlIwx.cpp: 1 while a unicast MI from macOS waits to be sent; the peer manager asks for one
@@ -186,6 +212,38 @@ static uint64_t itlInfraSumPkIn, itlInfraSumByIn, itlInfraSumPkOut, itlInfraSumB
 // multicast; bytes are scaled by the unicast share of packets.
 static uint64_t itlInfraLastMcIn, itlInfraLastMcOut, itlInfraSumMcIn, itlInfraSumMcOut;
 static uint32_t itlInfraTicks, itlInfraStatFails;
+// Unicast TX per access category (ItlInfraReport.hpp, D2), counted as packets are queued for the card (on the
+// command gate) and read by reportInfraTraffic (on the watchdog's work loop).
+static uint64_t itlInfraTxPk[4], itlInfraTxBy[4];
+static uint64_t itlInfraLastTxPk[4], itlInfraLastTxBy[4], itlInfraSumTxPk[4];
+static uint64_t itlInfraPublishedUS;
+static uint32_t itlInfraFeedsAw, itlInfraFeedsWatchdog;
+// Read before the packet is queued (the queue may free it); counted once it was. ac 4 = not counted.
+struct ItlInfraTx {
+    unsigned ac = 4;
+    uint64_t bytes = 0;
+};
+static ItlInfraTx itlInfraTxOf(mbuf_t m)
+{
+    ItlInfraTx tx;
+    uint8_t dst = 1;
+    if (!m || mbuf_copydata(m, 0, 1, &dst) != 0 || (dst & 1))   // group frames stay out, as before
+        return tx;
+    tx.ac = ItlInfra::acForTrafficClass(unsigned(mbuf_get_traffic_class(m)));
+    tx.bytes = uint64_t(mbuf_pkthdr_len(m));
+    return tx;
+}
+static void itlInfraCountTx(const ItlInfraTx &tx)
+{
+    if (tx.ac >= 4)
+        return;
+    __atomic_fetch_add(&itlInfraTxPk[tx.ac], 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&itlInfraTxBy[tx.ac], tx.bytes, __ATOMIC_RELAXED);
+}
+// D5: the AWDL sync role (event 46) and how net80211's roams ended (event 80), ItlInfraReport.hpp.
+extern volatile uint32_t itlAWDLAwStartFollowing;
+static ItlInfra::SyncRole itlSyncRole;
+static ItlInfra::Roam itlRoam;
 // -itlawstart, ItlIwx.cpp builds the payload: a timer on the watchdog's work loop posts
 // APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START on the AWDL interface at each extended AW of the follower's clock.
 extern bool itlAWDLAwStart(uint8_t *out36, uint64_t *nextInUS);
@@ -287,12 +345,39 @@ IOReturn ItlAWDLInterface::getAWDL_AF_SECONDARY_PAYLOAD_CAPABILITIES(apple80211_
     return kIOReturnSuccess;
 }
 
+// macOS's election result after each election (programChipWithNewMaster): hop count, root and metrics. The
+// follower syncs to what macOS chose, as a real Mac's firmware does, instead of to its own election's pick.
 IOReturn ItlAWDLInterface::setAWDL_ELECTION_PARAMS(apple80211_awdl_election_params *data)
 {
     if (!nativeState.accept)
         return unsupported("setAWDL_ELECTION_PARAMS");
-    // Acknowledged only: there is no firmware election, and the contents aren't read.
-    return data ? kIOReturnSuccess : kIOReturnBadArgument;
+    if (!data)
+        return kIOReturnBadArgument;
+    ++itlAWDLMacChoiceParams;
+    if (ItlAWDL::parseMacOSElectionParams(reinterpret_cast<const uint8_t *>(data), ItlAWDL::kMacOSElectionParamsLength,
+                                          &itlAWDLMacChoiceWork, itlAWDLMacChoiceNowUS()))
+        itlAWDLMacChoicePublish();
+    else
+        ++itlAWDLMacChoiceRejected;
+    return kIOReturnSuccess;
+}
+
+// The parent macOS elected, when it is another device, with its sync and election fields; sent just before
+// ELECTION_PARAMS. Refused before, which IO80211 logged as "AWDL can't send AWDL_ADVERTISERS for parent" and
+// otherwise carried on.
+IOReturn ItlAWDLInterface::setAWDL_AWDL_ADVERTISERS(awdl_peer_advert_add *data)
+{
+    if (!nativeState.accept)
+        return unsupported("setAWDL_AWDL_ADVERTISERS");
+    if (!data)
+        return kIOReturnBadArgument;
+    ++itlAWDLMacChoiceAdvertisers;
+    if (ItlAWDL::parseMacOSAdvertisers(reinterpret_cast<const uint8_t *>(data), ItlAWDL::kMacOSAdvertisersLength,
+                                       &itlAWDLMacChoiceWork, itlAWDLMacChoiceNowUS()))
+        itlAWDLMacChoicePublish();
+    else
+        ++itlAWDLMacChoiceRejected;
+    return kIOReturnSuccess;
 }
 
 // IO80211's determineAndSetEdgeRssiThreshold (26.7.2) sends this with the threshold at +0x10 of a
@@ -319,17 +404,18 @@ IOReturn ItlAWDLInterface::setAWDL_PEER_TRAFFIC_REGISTRATION(apple80211_awdl_pee
     return data ? kIOReturnSuccess : kIOReturnBadArgument;
 }
 
-// -itlpeercache: . IO80211 asks the driver to keep an AWDL peer in the "firmware
+// -itlpeercache: IO80211 asks the driver to keep an AWDL peer in the "firmware
 // peer cache" through APPLE80211_IOC_PEER_CACHE_CONTROL (IO80211P2PDataPathManager::
 // sendIoctlToCachePeer, decoded from 26.7.2). On success IO80211 itself counts the peer as
 // cached (_currentPeerCacheSize, the "CPC"/"Cached peer count" in its log) for an add; with
 // the old "unsupported" answer the count stays 0 and the AWDL schedule keeps choosing the
 // No-Cached-Peers states. The request is a 464-byte buffer IO80211 allocates: version at +0,
-// opcode at +4 (0 add, 2 delete; 1 and 3 are firmware indications going the other way),
-// peer address at +8. Intel firmware has no such cache, so the driver only acknowledges.
-// Known gap: IO80211 lowers the count only on the firmware's delete indication, which can't
-// be delivered on awdl0 (the AWDL peer manager handles that event number itself), so the count
-// can rise to IO80211's cap (8) but not fall.
+// opcode at +4 (0 add, 6 update, 2 delete; 1 and 3 are firmware indications going the other way),
+// peer address at +8. Intel firmware has no such cache, so the driver acknowledges and, as the chip
+// does, answers with the indication (AWDLPeerCache.hpp, posted from runPeerCache): IO80211 lowers the count
+// only on the delete indication. (An earlier note here said it couldn't reach IO80211 on awdl0; the 26.7.2
+// AWDL peer manager passes event 0x33 on while AWDL is on.)
+extern void itlAWDLPeerCacheChanged(uint32_t opcode, const uint8_t *mac);
 IOReturn ItlAWDLInterface::setPEER_CACHE_CONTROL(apple80211_peer_cache_control *data)
 {
     if (!nativeState.accept || !peerCacheAccept) {
@@ -343,20 +429,135 @@ IOReturn ItlAWDLInterface::setPEER_CACHE_CONTROL(apple80211_peer_cache_control *
     memcpy(&version, raw, sizeof(version));
     memcpy(&opcode, raw + 4, sizeof(opcode));
     IOReturn result = kIOReturnSuccess;
-    if (opcode == 0)
-        peerCacheAdds++;
-    else if (opcode == 2)
-        peerCacheDeletes++;
-    else {
+    if (opcode != ItlAWDL::PeerCacheRequests::kOpAdd && opcode != ItlAWDL::PeerCacheRequests::kOpUpdate &&
+        opcode != ItlAWDL::PeerCacheRequests::kOpDelete) {
         peerCacheOther++;
         result = kIOReturnUnsupported;
+    } else if (!peerCache.requested(opcode, version, raw + 8)) {
+        // The chip's indication, posted later. With no room for it the request is refused, so IO80211 doesn't count
+        // an add that would never be confirmed (counted as lost).
+        peerCacheRefused++;
+        result = kIOReturnNoResources;
+    } else if (opcode == ItlAWDL::PeerCacheRequests::kOpAdd) {
+        peerCacheAdds++;
+    } else if (opcode == ItlAWDL::PeerCacheRequests::kOpUpdate) {
+        peerCacheUpdates++;
+    } else {
+        peerCacheDeletes++;
     }
-    char text[160];
-    // Only the last two address bytes are shown.
-    snprintf(text, sizeof(text), "adds %u deletes %u other %u refused %u; last op %u ver %u peer ..:%02x:%02x",
-             peerCacheAdds, peerCacheDeletes, peerCacheOther, peerCacheRefused, opcode, version, raw[12], raw[13]);
-    setProperty("ITLAWDLPeerCache", text);
+    // The stations follow macOS's cache (AWDLCacheStations.hpp), for each request it accepted.
+    if (result == kIOReturnSuccess)
+        itlAWDLPeerCacheChanged(opcode, raw + 8);
+    peerCacheLastOp = opcode;
+    peerCacheLastVersion = version;
+    peerCacheLastPeer[0] = raw[12];
+    peerCacheLastPeer[1] = raw[13];
+    publishPeerCache();
     return result;
+}
+
+// ITLAWDLPeerCache: IO80211's requests, the driver's asks, and the indications posted. Only the last two address
+// bytes are shown.
+void ItlAWDLInterface::publishPeerCache()
+{
+    char text[256];
+    snprintf(text, sizeof(text), "adds %u updates %u deletes %u other %u refused %u; last op %u ver %u peer ..:%02x:%02x; "
+             "asked %u already cached %u, indications posted %u lost %u; activity rx %u tx %u%s",
+             peerCacheAdds, peerCacheUpdates, peerCacheDeletes, peerCacheOther, peerCacheRefused, peerCacheLastOp, peerCacheLastVersion,
+             peerCacheLastPeer[0], peerCacheLastPeer[1], peerCache.asks, peerCache.alreadyCached, peerCache.posted,
+             peerCache.dropped, peerCache.rxGiven, peerCache.txGiven,
+             peerCacheAsk ? "" : " (not asking: -itlnopeercachereq)");
+    setProperty("ITLAWDLPeerCache", text);
+}
+
+// How many peers IO80211 may keep in its peer cache for this card (IO80211P2PDataPathManager::configureP2PPeerCacheSize).
+// Broadcom answers its firmware's awdl_maxpeers; here it's the peers that get their own firmware station, at most 8
+// (itlAWDLPeerCacheMaximum). Refused like the cache control itself while AWDL isn't accepted, which leaves IO80211's
+// default of 8.
+extern unsigned itlAWDLPeerCacheMaximum();
+IOReturn ItlAWDLInterface::getPEER_CACHE_MAXIMUM_SIZE(apple80211_peer_cache_maximum_size *data)
+{
+    if (!nativeState.accept || !peerCacheAccept)
+        return unsupported("getPEER_CACHE_MAXIMUM_SIZE");
+    if (!data)
+        return kIOReturnBadArgument;
+    data->version = APPLE80211_VERSION;
+    data->max_peers = itlAWDLPeerCacheMaximum();
+    return kIOReturnSuccess;
+}
+
+// AWDLPeerCache.hpp. The indications first, so an add IO80211 sent last time is completed before the next ask.
+// APPLE80211_M_PEER_CACHE_CONTROL is message 51 (0x33), not named in our headers.
+extern unsigned itlAWDLDataPeers(ItlAWDL::DataPeer *out, unsigned max, uint64_t withinUS, uint64_t *nowUS);
+// IO80211's own exports (14.8.3 to the darwin 27 betas): the peer manager's lookup by address (no reference taken,
+// as IO80211's callers use it) and the two per-peer times its data path sets on every packet, in mach absolute time.
+extern "C" void *itlPeerManagerFindPeer(void *peerManager, const uint8_t *address)
+    __asm__("__ZN18IO80211PeerManager8findPeerEPh");
+extern "C" void itlPeerSetLastRxUnicast(void *peer, unsigned long long when)
+    __asm__("__ZN11IO80211Peer28setLastRxUnicastLinkActivityEy");
+extern "C" void itlPeerSetLastQueuePacket(void *peer, unsigned long long when)
+    __asm__("__ZN11IO80211Peer18setLastQueuePacketEy");
+void ItlAWDLInterface::runPeerCache()
+{
+    if (!nativeState.accept || !peerCacheAccept)
+        return;
+    constexpr unsigned kPeerCacheControlEvent = 51;
+    ItlAWDL::PeerCacheRequests::Indication in;
+    bool changed = false;
+    while (peerCache.next(&in)) {
+        uint8_t control[ItlAWDL::PeerCacheRequests::kControlBytes];
+        ItlAWDL::PeerCacheRequests::control(in, control);
+        reportDataPathEvents(kPeerCacheControlEvent, control, sizeof(control), false);
+        changed = true;
+    }
+    {
+        ItlAWDL::DataPeer peers[ItlAWDL::PeerCacheRequests::kPeers];
+        uint8_t due[ItlAWDL::PeerCacheRequests::kPeers][6];
+        uint64_t nowUS = 0;
+        const unsigned n = itlAWDLDataPeers(peers, ItlAWDL::PeerCacheRequests::kPeers, 2000000, &nowUS);
+        // -itlnopeercachereq stops only the driver's own cache requests (none due): the peers are still tracked, and
+        // their activity times below still go to IO80211.
+        const unsigned d = peerCache.due(peers, n, nowUS, due, peerCacheAsk ? ItlAWDL::PeerCacheRequests::kPeers : 0);
+        for (unsigned i = 0; i < d; ++i) {
+            // IO80211VirtualInterface::cachePeer: addPeerToFWCache with IO80211's own checks; the second argument
+            // comes back 1 when the peer was cached already.
+            unsigned int already = 0;
+            cachePeer(reinterpret_cast<ether_addr *>(due[i]), &already);
+            peerCache.answered(due[i], already);
+            changed = true;
+        }
+        // The data path's per-peer times, so IO80211 doesn't uncache a peer data still flows with. Only through the
+        // peer manager getPeerManager() returns when it is IO80211AWDLPeerManager (as itlReportAWDLData checks), and
+        // like it only on the verified builds (or with -itlawdlanybuild), where IO80211's uncaching rule was checked.
+        void *pm = n && (itlAWDLBuildVerified() || itlAWDLBuildForced())
+                       ? itlSkywalkGetPeerManager(static_cast<IO80211SkywalkInterface *>(this)) : nullptr;
+        if (pm && (reinterpret_cast<uintptr_t>(pm) < 0xffffff8000000000ULL ||
+                   *reinterpret_cast<const uintptr_t *>(pm) !=
+                       reinterpret_cast<uintptr_t>(itlNativeAWDLPeerManagerVtable + 2)))
+            pm = nullptr;
+        for (unsigned i = 0; pm && i < n; ++i) {
+            // Looked up first: a time counts as given only once IO80211 has the peer to give it to.
+            void *peer = itlPeerManagerFindPeer(pm, peers[i].addr);
+            if (!peer)
+                continue;
+            uint64_t rxUS = 0, txUS = 0;
+            if (!peerCache.activity(peers[i], &rxUS, &txUS))
+                continue;
+            // Driver uptime is clock_get_uptime's, the same clock as mach_absolute_time.
+            uint64_t abs = 0;
+            if (rxUS) {
+                nanoseconds_to_absolutetime(rxUS * 1000, &abs);
+                itlPeerSetLastRxUnicast(peer, abs);
+            }
+            if (txUS) {
+                nanoseconds_to_absolutetime(txUS * 1000, &abs);
+                itlPeerSetLastQueuePacket(peer, abs);
+            }
+            changed = true;
+        }
+    }
+    if (changed)
+        publishPeerCache();
 }
 
 extern bool itlAWDLBuildVerified();
@@ -368,6 +569,10 @@ void ItlAWDLInterface::acceptNativeRequests()
     setProperty("ItlwmAWDLNativeUp", true);
     debugFlagsWanted = itlResFlag("-itlawdlpmdebug", 0x2);
     peerCacheAccept = itlResFlag("-itlpeercache", 0x1);
+    {
+        int none = 0;
+        peerCacheAsk = peerCacheAccept && !PE_parse_boot_argn("-itlnopeercachereq", &none, sizeof(none));
+    }
     setProperty("ITLAWDLPeerCache", peerCacheAccept ? "on, no requests yet" : "off");
     // The request carries a raw pointer at a fixed offset, a layout checked only for the verified
     // builds. On any other build the copy is off, unless -itlawdlanybuild is set (itlAWDLBuildForced): then an
@@ -506,7 +711,8 @@ void ItlAWDLInterface::storeUnicastMI(const apple80211_awdl_oob_request *data)
     __atomic_store_n(&itlAWDLUmiPending, 1U, __ATOMIC_SEQ_CST);
 }
 
-bool ItlAWDLInterface::takeUnicastMI(uint8_t *output, size_t capacity, size_t *written, uint8_t peer[6], uint64_t nowUS)
+bool ItlAWDLInterface::takeUnicastMI(uint8_t *output, size_t capacity, size_t *written, uint8_t peer[6], uint64_t nowUS,
+                                     const uint8_t *execSlots)
 {
     if (!configurationLock || !output || !written || !peer)
         return false;
@@ -529,7 +735,7 @@ bool ItlAWDLInterface::takeUnicastMI(uint8_t *output, size_t capacity, size_t *w
     if (length && nowUS > atUS && nowUS - atUS > 2200000ULL)
         ++umiStale;
     else if (length) {
-        built = buildMITLVs(mi, length, output, capacity, written);
+        built = buildMITLVs(mi, length, output, capacity, written, execSlots);
         if (!built)
             ++umiBuildFailed;
     }
@@ -660,7 +866,8 @@ static bool itlAWDLTwoStreams()
     return cached == 1 && gItlAWDLCardStreams != 1;
 }
 
-bool ItlAWDLInterface::copyMasterIndication(uint8_t *output, size_t capacity, size_t *written)
+bool ItlAWDLInterface::copyMasterIndication(uint8_t *output, size_t capacity, size_t *written,
+                                            const uint8_t *execSlots)
 {
     if (!masterIndicationLength || !output || !written || !capacity || !configurationLock)
         return false;
@@ -672,13 +879,14 @@ bool ItlAWDLInterface::copyMasterIndication(uint8_t *output, size_t capacity, si
     const size_t miLength = masterIndicationLength;
     memcpy(mi, masterIndication, miLength);
     IOLockUnlock(configurationLock);
-    const bool ok = buildMITLVs(mi, miLength, output, capacity, written);
+    const bool ok = buildMITLVs(mi, miLength, output, capacity, written, execSlots);
     IOFree(mi, sizeof(masterIndication));
     return ok;
 }
 
 // The MI TLVs for our frames from a template macOS built (its MI, or a unicast MI, -itlawdlumi).
-bool ItlAWDLInterface::buildMITLVs(const uint8_t *mi, size_t miLength, uint8_t *output, size_t capacity, size_t *written)
+bool ItlAWDLInterface::buildMITLVs(const uint8_t *mi, size_t miLength, uint8_t *output, size_t capacity,
+                                   size_t *written, const uint8_t *execSlots)
 {
     if (!mi || !miLength || !output || !written || !capacity)
         return false;
@@ -688,15 +896,14 @@ bool ItlAWDLInterface::buildMITLVs(const uint8_t *mi, size_t miLength, uint8_t *
     if (!scratch)
         return false;
     size_t length = 0;
-    uint8_t execSlots[16];
-    const bool exec = itlAWDLExecPlan(execSlots);
+    const bool exec = execSlots != nullptr;
     ItlAWDL::ElectionAdvert electAdvert{};
     ItlAWDL::Clock electClock = ItlAWDL::ownClock();
     const bool elect = itlAWDLClockState(&electAdvert, &electClock);
     bool built = miLength && ItlAWDL::buildMasterIndicationTLVs(mi, miLength, localFrameAddress,
                                                           scratch, capacity, &length, uint8_t(itlAWDLFixedChannel()),
                                                           uint8_t(itlAWDLChannelClass()), itlAWDLTwoStreams(),
-                                                          exec ? execSlots : nullptr, elect ? &electAdvert : nullptr);
+                                                          execSlots, elect ? &electAdvert : nullptr);
     if (!built && (exec || elect)) {
         length = 0;
         built = miLength && ItlAWDL::buildMasterIndicationTLVs(mi, miLength, localFrameAddress,
@@ -997,13 +1204,18 @@ IOReturn ItlAWDLInterface::receiveManagementFrame(IO80211Controller *controller,
 // the native flag at +0xcc, which only IOSkywalkPacketQueue::initialize sets (25G241).
 void ItlAWDLInterface::noteQueueState(const char *key)
 {
-    char state[64];
+    char state[64] = {};
     size_t used = 0;
     static const char *const names[] = {"txs", "txc", "rxs", "rxc"};
-    for (unsigned i = 0; i < 4 && packetQueues[i]; ++i)
-        used += snprintf(state + used, sizeof(state) - used, "%s %u %u; ", names[i],
-                         packetQueues[i]->isEnabled() ? 1U : 0U,
-                         unsigned(reinterpret_cast<const uint8_t *>(packetQueues[i])[0xcc] & 1));
+    for (unsigned i = 0; i < 4 && packetQueues[i] && used + 1 < sizeof(state); ++i) {
+        const int r = snprintf(state + used, sizeof(state) - used, "%s %u %u; ", names[i],
+                               packetQueues[i]->isEnabled() ? 1U : 0U,
+                               unsigned(reinterpret_cast<const uint8_t *>(packetQueues[i])[0xcc] & 1));
+        if (r > 0) {
+            const size_t rem = sizeof(state) - 1 - used;
+            used += size_t(r) < rem ? size_t(r) : rem;
+        }
+    }
     setProperty(key, state);
 }
 
@@ -1071,16 +1283,64 @@ UInt32 ItlAWDLInterface::acceptTransmit(IOSkywalkPacket *const *packets, UInt32 
 }
 
 bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *written,
-                                   const uint8_t *holdPayloadFor, bool holdEverySize)
+                                   const uint8_t *holdPayloadFor, bool holdEverySize, const ItlAWDL::TxPassList *pass,
+                                   const ItlAWDL::TxPassList *holdList)
 {
     ++transmitDepthBins[ItlAWDL::depthBin(transmitQueued + parkedQueued)];
-    // The parked frames first, in their order, once their peer is no longer held.
-    while (parkedQueued && !(holdPayloadFor && ItlAWDL::sameAddress(parkedPeer, holdPayloadFor))) {
-        const auto &frame = parkedFrames[parkedHead];
+    // Whether a peer's unicast data waits now: the one peer the radio holds (holdPayloadFor), a further slot's
+    // peer that can't take frames now (holdList, -itlawdlmultipeer), or, while the listener is on a second channel
+    // (-itlschedsecond), every peer that isn't on that channel (pass).
+    auto listHeld = [&](const uint8_t *addr) { return holdList && holdList->contains(addr); };
+    auto peerHeld = [&](const uint8_t *addr) {
+        return (holdPayloadFor && ItlAWDL::sameAddress(addr, holdPayloadFor)) || listHeld(addr) ||
+            (pass && pass->holds(addr));
+    };
+    auto findParked = [&](const uint8_t *addr) -> int {
+        for (unsigned i = 0; i < parkedPeerCount; ++i)
+            if (ItlAWDL::sameAddress(parkedPeerTable[i].addr, addr))
+                return int(i);
+        return -1;
+    };
+    // parkedPeer names the peer whose parked frame is oldest, as it named the one parked peer before.
+    auto notePeer = [&]() {
+        uint32_t oldest = 0;
+        for (unsigned i = 0; i < parkedPeerCount; ++i) {
+            const uint32_t order = parkedFrames[parkedPeerTable[i].first].order;
+            if (!i || int32_t(order - oldest) < 0) {
+                oldest = order;
+                memcpy(parkedPeer, parkedPeerTable[i].addr, sizeof(parkedPeer));
+            }
+        }
+    };
+    // The parked frames first: of the peers no longer held, the one whose frame was parked first, its oldest frame.
+    while (parkedQueued) {
+        int pick = -1;
+        uint32_t oldest = 0;
+        for (unsigned i = 0; i < parkedPeerCount; ++i) {
+            const uint32_t order = parkedFrames[parkedPeerTable[i].first].order;
+            if (!peerHeld(parkedPeerTable[i].addr) && (pick < 0 || int32_t(order - oldest) < 0)) {
+                pick = int(i);
+                oldest = order;
+            }
+        }
+        if (pick < 0)
+            break;
+        auto &peer = parkedPeerTable[pick];
+        const unsigned index = peer.first;
+        auto &frame = parkedFrames[index];
         const auto result = ItlAWDL::buildDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
                                                                 transmitSequence, output, available, written);
-        parkedHead = (parkedHead + 1) % parkedFrameCount;
+        peer.first = frame.next;
+        if (!--peer.count) {
+            parkedPeerTable[pick] = parkedPeerTable[--parkedPeerCount];
+        }
+        frame.length = 0;   // an empty slot until the ring's head passes it
         --parkedQueued;
+        while (parkedUsed && !parkedFrames[parkedHead].length) {
+            parkedHead = (parkedHead + 1) % parkedFrameCount;
+            --parkedUsed;
+        }
+        notePeer();
         ++transmitPopped;
         if (result == ItlAWDL::BuildResult::Ready) {
             ++transmitSequence;
@@ -1097,21 +1357,46 @@ bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *wr
         // listener's unpaused queue, and QUIC counts overtaken packets as lost. Without it, only payload-sized
         // frames, as on iface157 to iface159. Held frames are parked, in order, so the frames behind them for
         // other peers still go; once some of its frames are parked, all of that peer's later ones join them.
-        const bool unicastData = result == ItlAWDL::BuildResult::Ready && output[0] == 0x08 && !(output[4] & 1);
-        const bool held = unicastData && holdPayloadFor && (holdEverySize || *written >= 1200) &&
-            ItlAWDL::sameAddress(output + 4, holdPayloadFor);
-        const bool behindParked = unicastData && parkedQueued && ItlAWDL::sameAddress(output + 4, parkedPeer);
+        // A peer held by the pass list (another channel) waits with every size: it isn't there to hear any. Group
+        // frames wait under their group address while the list is active, as the peers on the home channel would
+        // miss them; they're only ever parked then, so without a list they go as before.
+        const bool dataFrame = result == ItlAWDL::BuildResult::Ready && output[0] == 0x08;
+        const bool unicastData = dataFrame && !(output[4] & 1);
+        const bool held = (unicastData && holdPayloadFor && (holdEverySize || *written >= 1200) &&
+                           ItlAWDL::sameAddress(output + 4, holdPayloadFor)) ||
+            (unicastData && listHeld(output + 4)) || (dataFrame && pass && pass->holds(output + 4));
+        const int parkedAt = dataFrame && parkedQueued ? findParked(output + 4) : -1;
+        const bool behindParked = parkedAt >= 0;
         if (held || behindParked) {
             const bool shortFrame = *written < 1200;
-            if (parkedFrames && parkedQueued < parkedFrameCount &&
-                (!parkedQueued || ItlAWDL::sameAddress(output + 4, parkedPeer))) {
-                if (!parkedQueued)
-                    memcpy(parkedPeer, output + 4, sizeof(parkedPeer));
-                auto &slot = parkedFrames[(parkedHead + parkedQueued) % parkedFrameCount];
+            // A frame held only by the pass list (another channel) may use half the ring: the rest stays for the
+            // home channel's own holds, so a visit can't fill it and stop awdl0 behind a held frame once home.
+            const bool passOnly = !(unicastData && holdPayloadFor && ItlAWDL::sameAddress(output + 4, holdPayloadFor)) &&
+                !(unicastData && listHeld(output + 4)) && pass && pass->holds(output + 4);
+            const bool roomForPass = !passOnly || parkedUsed < parkedFrameCount / 2;
+            if (parkedFrames && parkedUsed < parkedFrameCount && roomForPass &&
+                (behindParked || parkedPeerCount < parkedPeerMax)) {
+                const unsigned index = (parkedHead + parkedUsed) % parkedFrameCount;
+                auto &slot = parkedFrames[index];
                 slot.length = frame.length;
+                slot.next = 0xffff;
+                slot.order = ++parkedSerial;
                 memcpy(slot.bytes, frame.bytes, frame.length);
+                if (behindParked) {
+                    auto &peer = parkedPeerTable[parkedAt];
+                    parkedFrames[peer.last].next = uint16_t(index);
+                    peer.last = uint16_t(index);
+                    ++peer.count;
+                } else {
+                    auto &peer = parkedPeerTable[parkedPeerCount++];
+                    memcpy(peer.addr, output + 4, sizeof(peer.addr));
+                    peer.first = peer.last = uint16_t(index);
+                    peer.count = 1;
+                }
+                ++parkedUsed;
                 ++parkedQueued;
                 parkedPeak = max(parkedPeak, parkedQueued);
+                notePeer();
                 ++transmitParked;
                 if (shortFrame)
                     ++transmitHeldShort;
@@ -1119,6 +1404,8 @@ bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *wr
                 --transmitQueued;
                 continue;
             }
+            if (parkedFrames && parkedUsed < parkedFrameCount)
+                ++parkedTableFull;   // room in the ring, but every peer entry is taken
             // No room to park it: it waits at the head, and what is behind it waits too, as before.
             // Once per frame, not once per attempt: the pump asks again every millisecond.
             if (shortFrame && transmitHeldMark != transmitPopped + 1) {
@@ -1141,6 +1428,28 @@ bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *wr
     return false;
 }
 
+bool ItlAWDLInterface::popTransmitFor(uint8_t *output, size_t available, size_t *written, const uint8_t *destination,
+                                      size_t maxLength)
+{
+    if (!output || !written || !destination || parkedQueued || !transmitQueued)
+        return false;
+    const auto &frame = transmitFrames[transmitHead];
+    if (frame.length < 14 || !ItlAWDL::sameAddress(frame.bytes, destination))
+        return false;
+    size_t length = 0;
+    const auto result = ItlAWDL::buildDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
+                                                            transmitSequence, output, available, &length);
+    if (result != ItlAWDL::BuildResult::Ready || length > maxLength || output[0] != 0x08 || (output[4] & 1) ||
+        !ItlAWDL::sameAddress(output + 4, destination))
+        return false;   // left for popTransmit, which handles it as before (a bad one is dropped there)
+    transmitHead = (transmitHead + 1) % transmitFrameCount;
+    --transmitQueued;
+    ++transmitPopped;
+    ++transmitSequence;
+    *written = length;
+    return true;
+}
+
 bool ItlAWDLInterface::serviceTransmit()
 {
     if (transmitDoneCount) {
@@ -1161,6 +1470,7 @@ bool ItlAWDLInterface::serviceTransmit()
         setProperty("ItlwmAWDLTxDropped", transmitDropped, 32);
         setProperty("ItlwmAWDLTxParked", transmitParked, 32);
         setProperty("ItlwmAWDLTxParkedPeak", parkedPeak, 32);
+        setProperty("ItlwmAWDLTxParkTableFull", parkedTableFull, 32);
         setProperty("ItlwmAWDLTxPassedParked", transmitPassed, 32);
         if (auto *depths = OSData::withBytes(transmitDepthBins, sizeof(transmitDepthBins))) {
             setProperty("ItlwmAWDLTxDepthBins", depths);
@@ -1243,6 +1553,7 @@ void ItlAWDLInterface::releaseNetworkResources()
     // The held peer's copies go with the queue they came from.
     parkedQueued = 0;
     parkedHead = 0;
+    parkedUsed = parkedPeerCount = 0;
     if (registrationAttempted) {
         registrationAttempted = false;
         deregisterEthernetInterface(0);
@@ -1287,7 +1598,11 @@ void ItlAWDLInterface::noteClientEvent(const char *what, IOService *client, long
         for (unsigned i = 1; i < depth && size_t(used) < sizeof(clientEvents[0]) - 20; ++i) {
             vm_offset_t unslid = 0;
             vm_kernel_unslide_or_perm_external(vm_offset_t(frames[i]), &unslid);
-            used += snprintf(entry + used, sizeof(clientEvents[0]) - size_t(used), " %lx", (unsigned long)unslid);
+            const int r = snprintf(entry + used, sizeof(clientEvents[0]) - size_t(used), " %lx", (unsigned long)unslid);
+            if (r <= 0)
+                break;
+            const size_t rem = sizeof(clientEvents[0]) - 1 - size_t(used);
+            used += int(size_t(r) < rem ? size_t(r) : rem);
         }
     }
     ++clientEventCount;
@@ -1358,6 +1673,7 @@ void ItlAWDLInterface::free()
         IOFree(parkedFrames, sizeof(TransmitFrame) * parkedFrameCount);
         parkedFrames = nullptr;
         parkedQueued = 0;
+        parkedUsed = parkedPeerCount = 0;
     }
     if (configurationLock) {
         IOLockFree(configurationLock);
@@ -1575,7 +1891,7 @@ IOReturn ItlAWDLInterface::initializeNetwork(IO80211Controller *controller,
             IOFree(parkedFrames, sizeof(TransmitFrame) * parkedFrameCount);
             parkedFrames = nullptr;
         }
-        parkedQueued = parkedHead = 0;
+        parkedQueued = parkedHead = parkedUsed = parkedPeerCount = 0;
         parkedFrameCount = min(transmitFrameCount, parkedFrameMax);
         parkedFrames = static_cast<TransmitFrame *>(IOMalloc(sizeof(TransmitFrame) * parkedFrameCount));
         setProperty("ItlwmAWDLTxParkFrames", parkedFrames ? parkedFrameCount : 0, 32);
@@ -1680,6 +1996,8 @@ IOReturn itlAWDLReceiveAction(IOEthernetController *owner, mbuf_t packet, size_t
 // Which sync frames were built: with macOS's MI (services, host name), PSF, or an ordinary frame in an MI
 // slot because no MI was available or it failed. Counts only; no frame content is published.
 
+// ItlIwx.cpp, -itlawdlframedump: keeps a copy of a built sync frame (AWDLFrameDump.hpp).
+extern void itlAWDLFrameDumpTx(const uint8_t *frame, size_t length, uint64_t nowUS);
 IOReturn AirportItlwm::buildAWDLSyncProbe(mbuf_t *packet, uint64_t nowUS)
 {
 #if defined(ITL_AWDL_NATIVE)
@@ -1701,17 +2019,31 @@ IOReturn AirportItlwm::buildAWDLSyncProbe(mbuf_t *packet, uint64_t nowUS)
     auto *interface = static_cast<ItlAWDLInterface *>(fAWDLInterface);
     interface->retain();
     const auto status = interface->copyFrameConfiguration(snapshot);
+    if (status != kIOReturnSuccess) {
+        interface->release();
+        setProperty("ItlwmAWDLSyncProbeStage", "snapshot-not-ready");
+        IODelete(snapshot, ItlAWDLInterface::FrameConfiguration, 1);
+        return status;
+    }
+    // Read the radio's schedule once per frame so TLV 18 and TLV 4 use the same snapshot and each MI is counted once.
+    // Slots that can't be encoded fall back to the fixed schedule in both TLVs, never in only one of them.
+    uint8_t execSlots[16];
+    bool exec = itlAWDLExecPlan(execSlots);
+    if (exec && !ItlAWDL::encodableSchedule(execSlots))
+        exec = false;
+    const uint8_t *execPlan = exec ? execSlots : nullptr;
     // Alternate the peer manager's service-carrying MI with sync-only PSF frames.
     // On any problem with the MI, this stays an ordinary frame.
     // a unicast MI macOS asked for goes first, to its peer, and doesn't count as the MI turn.
     uint8_t umiPeer[6] = {};
     size_t umiLength = 0;
-    const bool isUMI = status == kIOReturnSuccess && itlAWDLUmiPending && itlAWDLUmiGo &&
-        interface->takeUnicastMI(snapshot->staticTLVs, sizeof(snapshot->staticTLVs), &umiLength, umiPeer, nowUS);
+    const bool isUMI = itlAWDLUmiPending && itlAWDLUmiGo &&
+        interface->takeUnicastMI(snapshot->staticTLVs, sizeof(snapshot->staticTLVs), &umiLength, umiPeer, nowUS,
+                                 execPlan);
     const bool wantMI = !isUMI && (itlAWDLForceMI || (awdlProbeSequence & 1));   // forced MI
     size_t miLength = isUMI ? umiLength : 0;
-    const bool isMI = isUMI || (status == kIOReturnSuccess && wantMI &&
-        interface->copyMasterIndication(snapshot->staticTLVs, sizeof(snapshot->staticTLVs), &miLength));
+    const bool isMI = isUMI || (wantMI &&
+        interface->copyMasterIndication(snapshot->staticTLVs, sizeof(snapshot->staticTLVs), &miLength, execPlan));
     const bool isPSF = !isMI && !wantMI && interface->hasMasterIndication();
     if (isMI) {
         snapshot->templateLength = miLength;
@@ -1723,17 +2055,13 @@ IOReturn AirportItlwm::buildAWDLSyncProbe(mbuf_t *packet, uint64_t nowUS)
         if (!isMI)
             ++awdlSyncMIMissing;
     }
-    interface->release();
-    if (status != kIOReturnSuccess) {
-        setProperty("ItlwmAWDLSyncProbeStage", "snapshot-not-ready");
-        IODelete(snapshot, ItlAWDLInterface::FrameConfiguration, 1);
-        return status;
-    }
     setProperty("ItlwmAWDLSyncProbeTemplateLength", snapshot->templateLength, 32);
     setProperty("ItlwmAWDLSyncProbeStage", "snapshot-copied");
     setProperty("ItlwmAWDLRequestedTimingPresent", snapshot->hasRequestedTiming);
     setProperty("ItlwmAWDLRequestedAWLength", snapshot->parameters.availability_window_length, 32);
     setProperty("ItlwmAWDLRequestedAWPeriod", snapshot->parameters.availability_window_period, 32);
+    // the 24th byte of AWDL_SYNC_PARAMS (see apple80211_ioctl.h): published to learn its values; nothing acts on it.
+    setProperty("ItlwmAWDLRequestedNonElectionMaster", snapshot->parameters.non_election_master, 32);
     // Reject contradictory native channel-sequence TLVs rather than claiming
     // the native requested sequence was applied to this fixed-channel test.
     bool valid = true;
@@ -1745,12 +2073,6 @@ IOReturn AirportItlwm::buildAWDLSyncProbe(mbuf_t *packet, uint64_t nowUS)
         }
         off += 3+count;
     }
-    // After the check above, which still refuses a native channel-sequence TLV.
-    uint8_t execSlots[16];
-    bool exec = itlAWDLExecPlan(execSlots);   // the schedule the radio really follows
-    // Slots that can't be encoded fall back to the fixed schedule in both TLVs, never in only one of them.
-    for (unsigned i = 0; exec && i < 16; ++i)
-        if (!ItlAWDL::fixedScheduleChannel(execSlots[i])) exec = false;
     // our own metric and counter for the driver's election, then its result and clock.
     {
         uint32_t selfMetric = 0, selfCounter = 0;
@@ -1780,7 +2102,11 @@ IOReturn AirportItlwm::buildAWDLSyncProbe(mbuf_t *packet, uint64_t nowUS)
     }
     uint8_t sync[73]; size_t syncLength = 0;
     const uint8_t fixedChannel = uint8_t(itlAWDLFixedChannel());
-    ItlAWDL::SyncPrefix settings = {fixedChannel,fixedChannel,0,0,16,110,0x1000,16,16,0,3,3,3,3,{}};
+    // Sync parameter flags: 0x1800, as every Apple device sends (2026-11-27/28 frame dumps: iPhone and a real Mac both
+    // 0x1800; ours was 0x1000). macOS's IO80211 parser doesn't read this word (parseAwdlSyncParamsTlv), so any
+    // effect is in the peer's firmware; bit 0x0800's meaning isn't known.
+    constexpr uint16_t kSyncFlags = 0x1800;
+    ItlAWDL::SyncPrefix settings = {fixedChannel,fixedChannel,0,0,16,110,kSyncFlags,16,16,0,3,3,3,3,{}};
     memcpy(settings.master, elect ? electAdvert.master : snapshot->address, 6);
     // the elected clock (the master's, or our own epoch-0 clock as before).
     uint64_t clockEpochUS = 0;
@@ -1818,6 +2144,7 @@ IOReturn AirportItlwm::buildAWDLSyncProbe(mbuf_t *packet, uint64_t nowUS)
                     mbuf_maxlen(result), &length) == ItlAWDL::BuildResult::Ready) {
                 mbuf_setlen(result,length); mbuf_pkthdr_setlen(result,length);
                 *packet = result; error = kIOReturnSuccess;
+                itlAWDLFrameDumpTx(static_cast<const uint8_t *>(mbuf_data(result)), length, nowUS);
                 // A unicast MI doesn't take a turn of the MI/PSF alternation (its sequence number is still new).
                 awdlProbeSequence = uint16_t((awdlProbeSequence + (isUMI ? 2 : 1)) & 4095);
                 if (isUMI)
@@ -1827,6 +2154,7 @@ IOReturn AirportItlwm::buildAWDLSyncProbe(mbuf_t *packet, uint64_t nowUS)
         }
     }
     IODelete(snapshot, ItlAWDLInterface::FrameConfiguration, 1);
+    interface->release();
     // A failed frame still moves the sequence on, so a failing MI doesn't hold the alternation on itself.
     if (error != kIOReturnSuccess)
         awdlProbeSequence = uint16_t((awdlProbeSequence + 1) & 4095);
@@ -1873,6 +2201,23 @@ IOReturn itlAWDLBuildTransmit(IOEthernetController *owner, mbuf_t *packet, const
     return controller ? controller->buildAWDLTransmit(packet, holdPayloadFor, holdEverySize) : kIOReturnNotReady;
 }
 
+// -itlschedsecond: as above, and while the listener is on a second channel only `pass`'s peers' unicast data goes.
+IOReturn itlAWDLBuildTransmit(IOEthernetController *owner, mbuf_t *packet, const uint8_t *holdPayloadFor,
+                              bool holdEverySize, const ItlAWDL::TxPassList *pass)
+{
+    auto *controller = OSDynamicCast(AirportItlwm, owner);
+    return controller ? controller->buildAWDLTransmit(packet, holdPayloadFor, holdEverySize, pass) : kIOReturnNotReady;
+}
+
+// -itlawdlmultipeer: as above, and the further slots in holdList park their frames, as the slot 0 peer's do.
+IOReturn itlAWDLBuildTransmit(IOEthernetController *owner, mbuf_t *packet, const uint8_t *holdPayloadFor,
+                              bool holdEverySize, const ItlAWDL::TxPassList *pass, const ItlAWDL::TxPassList *holdList)
+{
+    auto *controller = OSDynamicCast(AirportItlwm, owner);
+    return controller ? controller->buildAWDLTransmit(packet, holdPayloadFor, holdEverySize, pass, holdList) :
+        kIOReturnNotReady;
+}
+
 unsigned itlAWDLTransmitHeldShort(IOEthernetController *owner)
 {
     auto *controller = OSDynamicCast(AirportItlwm, owner);
@@ -1891,7 +2236,8 @@ bool itlAWDLServiceTransmit(IOEthernetController *owner)
     return controller && controller->serviceAWDLTransmit();
 }
 
-IOReturn AirportItlwm::buildAWDLTransmit(mbuf_t *packet, const uint8_t *holdPayloadFor, bool holdEverySize)
+IOReturn AirportItlwm::buildAWDLTransmit(mbuf_t *packet, const uint8_t *holdPayloadFor, bool holdEverySize,
+                                         const ItlAWDL::TxPassList *pass, const ItlAWDL::TxPassList *holdList)
 {
     if (!packet || *packet || !_fWorkloop || !_fWorkloop->inGate() || !awdlManagementInputEnabled || !fAWDLInterface)
         return kIOReturnNotReady;
@@ -1902,7 +2248,38 @@ IOReturn AirportItlwm::buildAWDLTransmit(mbuf_t *packet, const uint8_t *holdPayl
     auto *interface = static_cast<ItlAWDLInterface *>(fAWDLInterface);
     interface->retain();
     const bool ready = interface->popTransmit(static_cast<uint8_t *>(mbuf_data(result)), mbuf_maxlen(result), &length, holdPayloadFor,
-                                                 holdEverySize);
+                                                 holdEverySize, pass, holdList);
+    interface->release();
+    if (!ready) {
+        mbuf_freem(result);
+        return kIOReturnNotFound;
+    }
+    mbuf_setlen(result, length);
+    mbuf_pkthdr_setlen(result, length);
+    *packet = result;
+    return kIOReturnSuccess;
+}
+
+IOReturn itlAWDLBuildTransmitFor(IOEthernetController *owner, mbuf_t *packet, const uint8_t *destination,
+                                 size_t maxLength)
+{
+    auto *controller = OSDynamicCast(AirportItlwm, owner);
+    return controller ? controller->buildAWDLTransmitFor(packet, destination, maxLength) : kIOReturnNotReady;
+}
+
+IOReturn AirportItlwm::buildAWDLTransmitFor(mbuf_t *packet, const uint8_t *destination, size_t maxLength)
+{
+    if (!packet || *packet || !destination || !_fWorkloop || !_fWorkloop->inGate() || !awdlManagementInputEnabled ||
+        !fAWDLInterface)
+        return kIOReturnNotReady;
+    mbuf_t result = nullptr;
+    if (mbuf_getpacket(MBUF_DONTWAIT, &result) || !result)
+        return kIOReturnNoMemory;
+    size_t length = 0;
+    auto *interface = static_cast<ItlAWDLInterface *>(fAWDLInterface);
+    interface->retain();
+    const bool ready = interface->popTransmitFor(static_cast<uint8_t *>(mbuf_data(result)), mbuf_maxlen(result), &length,
+                                                 destination, maxLength);
     interface->release();
     if (!ready) {
         mbuf_freem(result);
@@ -2120,19 +2497,35 @@ static void itlAwStartFire(OSObject *owner, IOTimerEventSource *sender)
         return;
     uint8_t ev[36];
     uint64_t next = 100000;
-    if ((itlAwStartPosted + itlAwStartIdle) % 4 == 0)
+    if ((itlAwStartPosted + itlAwStartIdle) % 4 == 0) {
         itlReportAWDLData(self);   // about 4 per second
+        if (self->fAWDLInterface)
+            static_cast<ItlAWDLInterface *>(self->fAWDLInterface)->runPeerCache();
+    }
     // close the AW that just ended before opening the next one, as the chip does.
     uint8_t end[40];
     if (self->fAWDLInterface && itlAWDLAwEnd(end, sizeof(end)))
         static_cast<ItlAWDLInterface *>(self->fAWDLInterface)->postMessage(APPLE80211_M_AWDL_AVAILABILITY_WINDOW_END, end,
                                                                           sizeof(end), false);
     if (self->fAWDLInterface && itlAWDLAwStart(ev, &next)) {
-        static_cast<ItlAWDLInterface *>(self->fAWDLInterface)->postMessage(APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START, ev,
-                                                                          sizeof(ev), false);
+        // D3: IO80211 samples the station's traffic from its AW-start handling (monitorInfraTraffic), so the
+        // counts go in right before each AW start and every sample sees its own interval. A 1 s feed against
+        // IO80211's ~1.049 s sample counted one interval twice about every 21 samples.
+        ++itlInfraFeedsAw;
+        self->reportInfraTraffic();
+        auto awdl = static_cast<ItlAWDLInterface *>(self->fAWDLInterface);
+        awdl->postMessage(APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START, ev, sizeof(ev), false);
         ++itlAwStartPosted;
+        // D5: event 46 when the role changes, as the chip's master and slave events do.
+        if (const uint32_t role = itlSyncRole.update(true, itlAWDLAwStartFollowing != 0)) {
+            uint8_t payload[16] = {};
+            memcpy(payload, &role, sizeof(role));
+            awdl->postMessage(46 /* sync role */, payload, sizeof(payload), false);
+        }
     } else {
         ++itlAwStartIdle;
+        if (!itlAWDLSyncOn)
+            itlSyncRole.update(false, false);
     }
     if (next < 2000)
         next = 2000;
@@ -2164,37 +2557,125 @@ void AirportItlwm::reportInfraTraffic()
     const int allIn = delta(st.packets_in, itlInfraLastPkIn), allByIn = delta(st.bytes_in, itlInfraLastByIn);
     const int allOut = delta(st.packets_out, itlInfraLastPkOut), allByOut = delta(st.bytes_out, itlInfraLastByOut);
     const int mcIn = delta(st.multicasts_in, itlInfraLastMcIn), mcOut = delta(st.multicasts_out, itlInfraLastMcOut);
+    uint64_t txPk[4], txBy[4];
+    int acPk[4], acBy[4];
+    for (unsigned ac = 0; ac < 4; ++ac) {
+        txPk[ac] = __atomic_load_n(&itlInfraTxPk[ac], __ATOMIC_RELAXED);
+        txBy[ac] = __atomic_load_n(&itlInfraTxBy[ac], __ATOMIC_RELAXED);
+        acPk[ac] = delta(txPk[ac], itlInfraLastTxPk[ac]);
+        acBy[ac] = delta(txBy[ac], itlInfraLastTxBy[ac]);
+    }
     if (!itlInfraStatsPrimed) {   // the first read only sets the baseline
         itlInfraStatsPrimed = true;
         return;
     }
     // unicast packets, and bytes in proportion (64-bit, no overflow for int inputs).
-    const int pkIn = allIn > mcIn ? allIn - mcIn : 0, pkOut = allOut > mcOut ? allOut - mcOut : 0;
+    const int pkIn = allIn > mcIn ? allIn - mcIn : 0;
     const int byIn = allIn > 0 ? int((int64_t)allByIn * pkIn / allIn) : 0;
-    const int byOut = allOut > 0 ? int((int64_t)allByOut * pkOut / allOut) : 0;
+    (void)allOut;
+    (void)allByOut;
+    // TX: the unicast packets queued since the last feed, each under its traffic class's access category.
+    // 64-bit: each access category's count is clamped to INT_MAX, and four of them can add up past it.
+    int64_t pkOut = 0, byOut = 0;
+    for (unsigned ac = 0; ac < 4; ++ac) {
+        pkOut += acPk[ac];
+        byOut += acBy[ac];
+    }
     itlInfraSumMcIn += mcIn;
     itlInfraSumMcOut += mcOut;
     auto netif = static_cast<IO80211SkywalkInterface *>(fNetIf);
     if (fHalService->get80211Controller()->ic_state == IEEE80211_S_RUN) {
         if (pkIn > 0)
             itlRecordInputPacket(netif, pkIn, byIn);
-        if (pkOut > 0)
-            itlRecordOutputPacket(netif, 0 /* APPLE80211_WME_AC_BE */, pkOut, byOut);
+        for (int ac = 0; ac < 4; ++ac) {
+            if (acPk[ac] > 0)
+                itlRecordOutputPacket(netif, ac, acPk[ac], acBy[ac]);
+            itlInfraSumTxPk[ac] += acPk[ac];
+        }
         itlInfraSumPkIn += pkIn;
         itlInfraSumByIn += byIn;
         itlInfraSumPkOut += pkOut;
         itlInfraSumByOut += byOut;
     }
-    if (++itlInfraTicks % 5 == 0) {
-        char s[220];
-        snprintf(s, sizeof(s), "ticks %u fails %u; reported (unicast) in %llu pkts %llu bytes, out %llu pkts %llu bytes; "
-                 "left out multicast/broadcast in %llu out %llu",
-                 itlInfraTicks, itlInfraStatFails, (unsigned long long)itlInfraSumPkIn,
-                 (unsigned long long)itlInfraSumByIn, (unsigned long long)itlInfraSumPkOut,
-                 (unsigned long long)itlInfraSumByOut, (unsigned long long)itlInfraSumMcIn,
-                 (unsigned long long)itlInfraSumMcOut);
+    ++itlInfraTicks;
+    uint64_t nowUS, uptime;
+    clock_get_uptime(&uptime);
+    absolutetime_to_nanoseconds(uptime, &nowUS);
+    nowUS /= 1000;
+    if (nowUS - itlInfraPublishedUS >= 5000000) {   // every 5 s, however often it's fed
+        itlInfraPublishedUS = nowUS;
+        char s[320];
+        snprintf(s, sizeof(s), "feeds %u (at AW start %u, watchdog %u) fails %u; reported (unicast) in %llu pkts %llu bytes, "
+                 "out %llu pkts %llu bytes (BE %llu BK %llu VI %llu VO %llu); left out multicast/broadcast in %llu out %llu",
+                 itlInfraTicks, itlInfraFeedsAw, itlInfraFeedsWatchdog, itlInfraStatFails,
+                 (unsigned long long)itlInfraSumPkIn, (unsigned long long)itlInfraSumByIn,
+                 (unsigned long long)itlInfraSumPkOut, (unsigned long long)itlInfraSumByOut,
+                 (unsigned long long)itlInfraSumTxPk[0], (unsigned long long)itlInfraSumTxPk[1],
+                 (unsigned long long)itlInfraSumTxPk[2], (unsigned long long)itlInfraSumTxPk[3],
+                 (unsigned long long)itlInfraSumMcIn, (unsigned long long)itlInfraSumMcOut);
         setProperty("ITLInfraStats", s);
     }
+}
+
+// D5: event 80 on the AWDL interface when one of net80211's roams ends (ItlInfraReport.hpp). From the 1 s
+// watchdog, so up to a second after the chip would.
+void AirportItlwm::reportRoam()
+{
+    if (!fHalService)
+        return;
+    struct ieee80211com *ic = fHalService->get80211Controller();
+    struct ieee80211_node *ni = ic->ic_bss;
+    const bool running = ic->ic_state == IEEE80211_S_RUN && ni && ni->ni_port_valid;
+    const bool searching = ic->ic_state <= IEEE80211_S_SCAN;
+    uint64_t uptime, ns;
+    clock_get_uptime(&uptime);
+    absolutetime_to_nanoseconds(uptime, &ns);
+    uint32_t status = 0;
+    if (!itlRoam.update(ic->ic_roam_starts, ic->ic_roam_target, running, ni ? ni->ni_bssid : nullptr, searching,
+                        ns / 1000, &status))
+        return;
+    if (fAWDLInterface)
+        static_cast<ItlAWDLInterface *>(fAWDLInterface)->postMessage(80 /* roam complete */, &status, sizeof(status),
+                                                                     false);
+    char text[128];
+    snprintf(text, sizeof(text), "roams %u: completed %u, failed %u, timed out %u; last status 0x%x; sync role posts %u",
+             itlRoam.seen, itlRoam.ok, itlRoam.failed, itlRoam.timedOut, status, itlSyncRole.posts);
+    setProperty("ITLRoamEvents", text);
+}
+
+// ItlwmRxErrors: why received frames were dropped, so a report of en0 input errors (netstat -i)
+// can tell decryption, replay, Block Ack reordering and association problems apart (#69).
+// Every 5 s, only when something changed.
+void AirportItlwm::publishRxErrors()
+{
+    if (++rxErrorsTick % 5)
+        return;
+    struct ieee80211com *ic = fHalService->get80211Controller();
+    const struct ieee80211_stats &s = ic->ic_stats;
+    const uint32_t inputErrors = ic->ic_ac.ac_if.netStat ? ic->ic_ac.ac_if.netStat->inputErrors : 0;
+    const uint32_t sum = inputErrors + s.is_ccmp_hw_notccm + s.is_ccmp_hw_micfail + s.is_ccmp_replays +
+        s.is_ccmp_decap_fail + s.is_rx_wepfail + s.is_rx_unencrypted + s.is_rx_unauth + s.is_rx_wrongbss +
+        s.is_rx_notassoc + s.is_rx_tooshort + s.is_ht_rx_ba_winmiss + s.is_ht_rx_ba_dup +
+        s.is_ht_rx_frame_below_ba_winstart + s.is_ht_rx_ba_unauth + s.is_ht_rx_ba_agreements;
+    if (rxErrorsPublished && sum == rxErrorsLastSum)
+        return;
+    rxErrorsPublished = true;
+    rxErrorsLastSum = sum;
+    char text[480];
+    snprintf(text, sizeof(text),
+             "input errors %u; firmware not CCM %u, decrypt/MIC failed %u; CCMP replay %u, no key/ExtIV %u; "
+             "software decrypt failed %u; unencrypted %u; port not valid %u; wrong BSS %u; not associated %u; "
+             "too short %u; Block Ack window miss %u, duplicate %u, below window %u; "
+             "Block Ack agreements %u, before port valid %u",
+             inputErrors, s.is_ccmp_hw_notccm, s.is_ccmp_hw_micfail, s.is_ccmp_replays, s.is_ccmp_decap_fail,
+             s.is_rx_wepfail, s.is_rx_unencrypted, s.is_rx_unauth, s.is_rx_wrongbss, s.is_rx_notassoc,
+             s.is_rx_tooshort, s.is_ht_rx_ba_winmiss, s.is_ht_rx_ba_dup, s.is_ht_rx_frame_below_ba_winstart,
+             s.is_ht_rx_ba_agreements, s.is_ht_rx_ba_unauth);
+    setProperty("ItlwmRxErrors", text);
+    extern bool itlRxDiagText(char *out, size_t size);
+    static char diag[1400];
+    if (itlRxDiagText(diag, sizeof(diag)))
+        setProperty("ITLRxErrDiag", diag);
 }
 
 void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
@@ -2203,8 +2684,20 @@ void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
         return;
     struct _ifnet *ifp = &fHalService->get80211Controller()->ic_ac.ac_if;
     (*ifp->if_watchdog)(ifp);
-    reportInfraTraffic();   // -itlinfrastats only
+    // -itlinfrastats only. While AW starts are posted they feed it (D3); this covers AWDL being off, when
+    // IO80211 doesn't sample anyway, and keeps the baseline current.
+    static uint32_t awStartsSeen;
+    if (!itlAwStartTimer || itlAwStartPosted == awStartsSeen) {
+        ++itlInfraFeedsWatchdog;
+        reportInfraTraffic();
+    }
+    awStartsSeen = itlAwStartPosted;
+    reportRoam();
     itlReportAWDLData(this);   // -itlawdlstats only (also from the AW-start timer)
+#if defined(ITL_AWDL_NATIVE)
+    if (fAWDLInterface)
+        static_cast<ItlAWDLInterface *>(fAWDLInterface)->runPeerCache();   // also from the AW-start timer
+#endif
     if (!itlAwStartState) {   // started once, from the watchdog
         itlAwStartState = itlResFlag("-itlawstart", 0x1) ? 2 : 1;
         if (itlAwStartState == 2 && fWatchdogWorkLoop) {
@@ -2217,8 +2710,9 @@ void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
         }
     }
     if (itlAwStartTimer && ++itlAwStartWatch % 5 == 0) {
-        char aw[96];
-        snprintf(aw, sizeof(aw), "posted %u idle %u", itlAwStartPosted, itlAwStartIdle);
+        char aw[128];
+        snprintf(aw, sizeof(aw), "posted %u idle %u; sync role posts %u (now %u: 1 master, 2 slave)", itlAwStartPosted,
+                 itlAwStartIdle, itlSyncRole.posts, itlSyncRole.posted);
         setProperty("ITLAWDLAwStartPosts", aw);
     }
     if (itlAwdlStatsState == 2 && itlAwStartWatch % 5 == 0) {
@@ -2228,6 +2722,16 @@ void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
                  itlAwdlStatsNoPath, itlAwdlStatsWrongPm, itlAWDLBuildVerified() ? "" : " (-itlawdlanybuild)");
         setProperty("ITLAWDLDataStats", st);
     }
+    publishRxErrors();
+#ifdef AIRPORT_WCL
+    // ItlwmWCLTrace (WCL.cpp): once a second, only when something new was recorded.
+    {
+        static uint32_t traceVersion = UINT32_MAX;
+        static char traceText[3072];
+        if (itlWCLTraceText(traceText, sizeof(traceText), &traceVersion))
+            setProperty("ItlwmWCLTrace", traceText);
+    }
+#endif
 #ifdef AIRPORT_WCL
     if (fNetIf)
         static_cast<AirportItlwmSkywalkInterface *>(fNetIf)->wclPostLinkQuality();
@@ -2241,16 +2745,13 @@ void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
 
 void AirportItlwm::fakeScanDone(OSObject *owner, IOTimerEventSource *sender)
 {
-#ifndef AIRPORT_WCL
-    UInt32 msg = 0;
-#endif
     AirportItlwm *that = (AirportItlwm *)owner;
 #ifdef AIRPORT_WCL
     if (that->fNetIf)
         static_cast<AirportItlwmSkywalkInterface *>(that->fNetIf)->completeWCLScan();
 #else
     if (that && that->fNetIf)
-        that->fNetIf->postMessage(APPLE80211_M_SCAN_DONE, &msg, 4, 0);
+        static_cast<AirportItlwmSkywalkInterface *>(that->fNetIf)->completeNativeScan();
 #endif
 }
 
@@ -2264,6 +2765,12 @@ bool AirportItlwm::init(OSDictionary *properties)
     awdlSyncEnable = true;
     fAWDLInterface = nullptr;
     int awdlBootValue = 0;
+#ifdef AIRPORT_WCL
+    int wakeArg = 0;
+    lidWakeEnabled = PE_parse_boot_argn("-itlwmlidwake", &wakeArg, sizeof(wakeArg));
+    if (lidWakeEnabled)
+        setProperty("ItlwmLidWakeState", "enabled");
+#endif
     // AirDrop only starts on a macOS build whose Wi-Fi stack was verified (AWDLBuildGuard.cpp).
     awdlInterfaceTest = itlAWDLBuildAllowed() && itlAWDLFlag("-itlawdliface");
     setProperty("ItlwmAWDLBuildCheck", itlAWDLBuildStatus());
@@ -2721,6 +3228,15 @@ bool AirportItlwm::startDriver(IOService *provider)
     return true;
 }
 
+// #130: on restart or shut down macOS doesn't power the card off first, so the network was never told the Mac left.
+// Apple's driver disconnects here; the HAL sends a deauthentication when connected.
+void AirportItlwm::systemWillShutdown(IOOptionBits specifier)
+{
+    if (fHalService && (specifier == kIOMessageSystemWillRestart || specifier == kIOMessageSystemWillPowerOff))
+        fHalService->leaveNetwork();
+    super::systemWillShutdown(specifier);
+}
+
 void AirportItlwm::stop(IOService *provider)
 {
 #if defined(ITL_AWDL_NATIVE)
@@ -3038,9 +3554,13 @@ UInt32 AirportItlwm::enqueuePacket(mbuf_t m)
     auto ic = fHalService->get80211Controller();
     auto ifp = &ic->ic_ac.ac_if;
     if (ic->ic_state == IEEE80211_S_RUN && ifp->if_snd.queue &&
-        m && mbuf_type(m) != MBUF_TYPE_FREE && (mbuf_flags(m) & MBUF_PKTHDR) &&
-        ifp->if_snd.queue->lockEnqueue(m))
-        return kIOReturnOutputSuccess;
+        m && mbuf_type(m) != MBUF_TYPE_FREE && (mbuf_flags(m) & MBUF_PKTHDR)) {
+        const ItlInfraTx tx = itlInfraTxOf(m);
+        if (ifp->if_snd.queue->lockEnqueue(m)) {
+            itlInfraCountTx(tx);
+            return kIOReturnOutputSuccess;
+        }
+    }
     if (ifp->netStat)
         ++ifp->netStat->outputErrors;
     if (m && mbuf_type(m) != MBUF_TYPE_FREE)
@@ -3078,9 +3598,12 @@ UInt32 AirportItlwm::outputPacket(mbuf_t m, void *param)
         freePacket(m);
         return kIOReturnOutputDropped;
     }
+    const ItlInfraTx tx = itlInfraTxOf(m);
     if (!ifp->if_snd.queue->lockEnqueue(m)) {
         freePacket(m);
         ret = kIOReturnOutputDropped;
+    } else {
+        itlInfraCountTx(tx);
     }
     (*ifp->if_start)(ifp);
     return ret;
@@ -3116,6 +3639,7 @@ IOReturn AirportItlwm::setHardwareAddress(const void *addrP, UInt32 addrBytes)
     auto ic = fHalService->get80211Controller();
     bool initializing = (ic->ic_if.if_flags & IFF_UP) && !(ic->ic_if.if_flags & IFF_RUNNING);
     auto update = AirportWCL::planMacUpdate(ic->ic_myaddr, address, addrBytes, initializing);
+    itlWCLTrace('m', 0, uint32_t(update), (ic->ic_if.if_flags & IFF_RUNNING) ? 1 : 0);
     if (update == AirportWCL::MacUpdate::Invalid)
         return kIOReturnBadArgument;
     if (update == AirportWCL::MacUpdate::Busy) {
@@ -3138,6 +3662,14 @@ IOReturn AirportItlwm::setHardwareAddress(const void *addrP, UInt32 addrBytes)
     if_setlladdr(&fHalService->get80211Controller()->ic_ac.ac_if, (const UInt8 *)addrP);
 #ifdef AIRPORT_WCL
     if (ic->ic_if.if_flags & IFF_RUNNING) {
+        // A real Mac's driver applies a new address with firmware commands and never reloads the firmware for it
+        // (AppleBCMWLANBGScanAdapter::generateAndApplyNewPrivateMACForScans, called from powerOn). The reload left
+        // macOS refusing scans for about 60 s after boot on some Macs (#130). Apply it in place where the HAL can
+        // (no station set up); restart the firmware only where it can't.
+        const IOReturn applied = fHalService->applyMacAddress();
+        itlWCLTrace('m', 1, uint32_t(applied), 0);
+        if (applied == kIOReturnSuccess)
+            return kIOReturnSuccess;
         ic->ic_wcl_mac_reconfig = true;
 #else
     if (fHalService->get80211Controller()->ic_state > IEEE80211_S_INIT) {
@@ -3254,6 +3786,12 @@ getCARD_CAPABILITIES(OSObject *object,
         (1 << APPLE80211_CAP_AES_CCM) | (1 << APPLE80211_CAP_TKIP) : 0;
     cd->capabilities[1] &= ~(1 << (APPLE80211_CAP_WPA1 - 8));
     cd->capabilities[5] = 0x40; // Scan completion events.
+    /* Advertise SAE only with -itlwmwpa3; Apple80211Associate2 filters SAE on MFP + SAE bits. */
+    if (fHalService->get80211Controller()->ic_wpa3) {
+        cd->capabilities[6] |= 0x01;
+        /* WCL requires capability byte 9 bit 3 for SAE; airportd rejects otherwise. */
+        cd->capabilities[9] |= 0x08;
+    }
     // Tahoe wifip2pd checks raw capability byte 4, bit 0 before requesting
     // an AWDL interface (25G241, 0x1000483b5). Expose it only for bring-up.
     if (awdlInterfaceTest) {
@@ -3276,6 +3814,11 @@ getCARD_CAPABILITIES(OSObject *object,
     cd->capabilities[2] = (1 << (APPLE80211_CAP_WME - 16)) |
         (1 << (APPLE80211_CAP_SHORT_GI_40MHZ - 16)) |
         (1 << (APPLE80211_CAP_SHORT_GI_20MHZ - 16));
+    // IO80211's Apple80211Scan checks byte 9 bit 1 to send SCAN_SSID_LIST
+    // requests (used by airportd for Instant Hotspot) via the unified
+    // APPLE80211_IOC_SCAN_REQ (0x0a) path that WCL's IO80211ScanManager
+    // handles, instead of legacy SCAN_REQ_MULTIPLE (0x56, EOPNOTSUPP on WCL).
+    cd->capabilities[9] |= 0x02;
     // Tahoe WCLDeviceConfiguration::isHeSupported reads byte 17, bit 7.
     // WCL uses this capability together with the BSS HE IE for PHY reporting.
     if (caps & IEEE80211_C_HE)
@@ -3370,7 +3913,12 @@ getCOUNTRY_CODE(OSObject *object,
         return kIOReturnError;
     cd->version = APPLE80211_VERSION;
     memset(user_override_cc, 0, sizeof(user_override_cc));
-    PE_parse_boot_argn("itlwm_cc", user_override_cc, 3);
+    if (PE_parse_boot_argn("itlwm_cc", user_override_cc, 3)) {
+        for (int i = 0; i < 2; ++i) {
+            if (user_override_cc[i] >= 'a' && user_override_cc[i] <= 'z')
+                user_override_cc[i] -= 'a' - 'A';
+        }
+    }
     /* user_override_cc > firmware_cc > geo_location_cc */
     strncpy((char*)cd->cc, user_override_cc[0] ? user_override_cc : ((cc_fw[0] == 'Z' && cc_fw[1] == 'Z' && geo_location_cc[0]) ? geo_location_cc : cc_fw), sizeof(cd->cc));
     return kIOReturnSuccess;
@@ -3379,6 +3927,8 @@ getCOUNTRY_CODE(OSObject *object,
 IOReturn AirportItlwm::
 setCOUNTRY_CODE(OSObject *object, struct apple80211_country_code_data *data)
 {
+    if (!data || data->version > APPLE80211_VERSION)
+        return kIOReturnBadArgument;
 #ifdef AIRPORT_WCL
     if (!data)
         return kIOReturnBadArgument;
@@ -3425,6 +3975,10 @@ setPOWER(OSObject *object,
     if (pd->num_radios > 0) {
         bool isRunning = (fHalService->get80211Controller()->ic_ac.ac_if.if_flags & IFF_RUNNING) != 0;
         if (pd->power_state[0] == 0) {
+            if (lidWakeEnabled) {
+                power_state = 0; // An off request wins even while firmware startup releases the gate.
+                __atomic_add_fetch(&radioOffGeneration, 1U, __ATOMIC_RELEASE);
+            }
             fHalService->get80211Controller()->ic_wcl_mac_reconfig = false;
             enableAwaitingPowerOn = false;
             changePowerStateToPriv(kPowerStateOff);
@@ -3702,15 +4256,104 @@ void AirportItlwm::setPowerStateOff()
 {
     XYLog("%s\n", __FUNCTION__);
     pmPowerState = kPowerStateOff;
+#ifdef AIRPORT_WCL
+    if (lidWakeEnabled) {
+        sleepRadioGeneration = __atomic_load_n(&radioOffGeneration, __ATOMIC_ACQUIRE);
+        lidRadioWasUp = power_state && fHalService &&
+            (fHalService->get80211Controller()->ic_ac.ac_if.if_flags & IFF_UP);
+        setProperty("ItlwmLidWakeState", lidRadioWasUp ? "radio up before sleep" : "radio down before sleep");
+        lidWakeAvailability(false);
+    }
+#endif
     enableAwaitingPowerOn = false;
     disableAdapter(bsdInterface);
     pmPolicyMaker->acknowledgeSetPowerState();
 }
 
+#ifdef AIRPORT_WCL
+// Only restore after a clamshell sleep when the lid is actually back open. A
+// maintenance wake with the lid shut (or missing PM information) stays on the normal path.
+static bool wokeFromClamshell()
+{
+    auto *root = IOService::getPMRootDomain();
+    if (!root) return false;
+    auto *reason = root->copyProperty(kRootDomainSleepReasonKey);
+    auto *text = OSDynamicCast(OSString, reason);
+    bool clamshell = text && text->isEqualTo(kIOPMClamshellSleepKey);
+    if (reason) reason->release();
+    if (!clamshell) return false;
+    auto *lid = root->copyProperty(kAppleClamshellStateKey);
+    bool open = lid == kOSBooleanFalse;
+    if (lid) lid->release();
+    return open;
+}
+
+void AirportItlwm::lidWakeAvailability(bool ready)
+{
+    if (!lidWakeEnabled) return;
+    lidFirmwareReady = ready && pmPowerState == kPowerStateOn;
+    if (lidWakeWaiting) {
+        lidWakeWaiting = false;
+        getCommandGate()->commandWakeup(&lidWakeWaiting);
+    }
+}
+
+void AirportItlwm::restoreLidRadio()
+{
+    const bool wasUp = lidRadioWasUp;
+    const uint32_t generation = sleepRadioGeneration;
+    lidRadioWasUp = false;
+    if (!wasUp) return;
+    if (!power_state || generation != __atomic_load_n(&radioOffGeneration, __ATOMIC_ACQUIRE)) {
+        setProperty("ItlwmLidWakeState", "radio request changed");
+        return;
+    }
+    if (!bsdInterface || !fHalService || !watchdogTimer || isInactive() ||
+        !getWorkQueue() || !getWorkQueue()->inGate()) {
+        setProperty("ItlwmLidWakeState", "resume path unavailable");
+        return;
+    }
+    if (!wokeFromClamshell()) {
+        setProperty("ItlwmLidWakeState", "not an open-lid resume");
+        return;
+    }
+    if (lidFirmwareReady) {
+        setProperty("ItlwmLidWakeState", "already ready");
+        return;
+    }
+
+    // setPowerState promises IOPM an ack within five seconds. The HAL starts
+    // firmware on its own task queue; release the gate while waiting at most one second.
+    AbsoluteTime deadline;
+    clock_interval_to_deadline(1000, kMillisecondScale, reinterpret_cast<uint64_t *>(&deadline));
+    lidWakeWaiting = true;
+    const IOReturn start = enableAdapter(bsdInterface);
+    if (start == kIOReturnSuccess)
+        enableAwaitingPowerOn = false; // Satisfies an enable deferred by #38 as well.
+    while (start == kIOReturnSuccess && lidWakeWaiting && power_state &&
+           generation == __atomic_load_n(&radioOffGeneration, __ATOMIC_ACQUIRE)) {
+        if (getCommandGate()->commandSleep(&lidWakeWaiting, deadline, THREAD_UNINT) != THREAD_AWAKENED)
+            break;
+    }
+    lidWakeWaiting = false;
+    const bool cancelled = generation != __atomic_load_n(&radioOffGeneration, __ATOMIC_ACQUIRE);
+    if (cancelled && !power_state && fHalService &&
+        (fHalService->get80211Controller()->ic_ac.ac_if.if_flags & IFF_UP))
+        disableAdapter(bsdInterface);
+    setProperty("ItlwmLidWakeState", cancelled ? "radio request changed" :
+        start != kIOReturnSuccess ? "start failed" :
+        lidFirmwareReady ? "ready before PM ack" : "no ready event before PM ack");
+}
+#endif
+
 void AirportItlwm::setPowerStateOn()
 {
     XYLog("%s\n", __FUNCTION__);
     pmPowerState = kPowerStateOn;
+#ifdef AIRPORT_WCL
+    if (lidWakeEnabled)
+        restoreLidRadio();
+#endif
     pmPolicyMaker->acknowledgeSetPowerState();
     // Wi-Fi was asked for while the card was still off (#38): start it now that it's powered.
     if (enableAwaitingPowerOn && power_state) {

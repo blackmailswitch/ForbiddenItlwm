@@ -15,7 +15,7 @@ Mac, the parts of Apple's code that the kexts' layouts and patches depend on, an
 
 3. Paste the whole output in [discussion #98](https://github.com/retropineaple/ForbiddenItlwm/discussions/98).
 
-It needs nothing extra. Perl, `codesign`, `sw_vers` and `uname` come with every macOS, and you don't need the
+It needs nothing extra. Perl, `codesign`, `kmutil`, `sw_vers` and `uname` come with every macOS, and you don't need the
 Command Line Tools, a Kernel Debug Kit or an installer. It runs in about a second and only reads two system files:
 
 - `/usr/sbin/bluetoothd`
@@ -41,11 +41,11 @@ bluetoothd. It doesn't contain your user name, Mac name, serial number, network 
 - **The Apple signature of bluetoothd.** While BTLEAdvFixup is loaded it patches bluetoothd in memory, so the signature
   then reads as invalid. That's expected, and the report says so. BlueToolFixup patches bluetoothd in memory the
   same way, so it reads as invalid with BlueToolFixup alone too. With neither loaded, a broken signature means the
-  system files were modified, for example by OpenCore Legacy Patcher, so tell us if you use it.
+  system files were modified, for example by OpenCore Legacy Patcher, so please mention it if you use it.
 
 `RESULT: everything ... matches this build` means every check the script makes passed. That's good evidence, so
 support can usually be added quickly, but it doesn't prove the build behaves the same: the script doesn't check
-everything, for example not BTLEAdvFixup's APFS and USB hooks. Anything else lists what differs, which is what we need to add it. Until a release
+everything, for example not BTLEAdvFixup's APFS and USB hooks. Anything else lists what differs, which is what's needed to add it. Until a release
 adds your build, the driver keeps AirDrop off on it (unless it runs an "expected" Sequoia 15.8.x kernel, or you use
 `-itlawdlanybuild`).
 
@@ -62,7 +62,7 @@ attach to your post in [discussion #98](https://github.com/retropineaple/Forbidd
   ```sh
   perl tools/check-my-mac.pl --kext IO80211Family --bluetoothd bluetoothd --family sequoia
   ```
-  Add `--skywalk IOSkywalkFamily` to check the Skywalk imports too.
+  Add `--skywalk IOSkywalkFamily` to check the Skywalk imports too, or `--kc FILE` to read a saved `BootKernelExtensions.kc` image directly.
 - **Import lists:** run `python3 tools/gen_check_my_mac.py --imports DIR` after a build, with `DIR/<target>/ForbiddenItlwm.kext`.
 - **Safety:** the script stops itself on deep recursion or after 120 s, so a bug can't fill memory and swap.
 - **Pattern table:** it is generated from `BTLEAdvFixup/BTLEAdvPatches.hpp`. Run `python3 tools/gen_check_my_mac.py`

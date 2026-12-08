@@ -25,6 +25,7 @@
 #include <IOKit/IOLib.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <AWDLTxPass.hpp>
 #include <IOKit/IOFilterInterruptEventSource.h>
 
 #include "ItlIwm.hpp"
@@ -80,7 +81,9 @@ public:
     IOReturn receiveAWDLActionFrame(mbuf_t, size_t, uint32_t, int32_t);
     void observeAWDLDataFrame(const uint8_t*, size_t);
     IOReturn buildAWDLSyncProbe(mbuf_t*, uint64_t);
-    IOReturn buildAWDLTransmit(mbuf_t*, const uint8_t *holdPayloadFor = nullptr, bool holdEverySize = false);
+    IOReturn buildAWDLTransmit(mbuf_t*, const uint8_t *holdPayloadFor = nullptr, bool holdEverySize = false,
+                               const ItlAWDL::TxPassList *pass = nullptr, const ItlAWDL::TxPassList *holdList = nullptr);
+    IOReturn buildAWDLTransmitFor(mbuf_t*, const uint8_t *destination, size_t maxLength);
     bool serviceAWDLTransmit();
     unsigned queuedAWDLTransmit();
     unsigned heldShortAWDLTransmit();
@@ -98,6 +101,7 @@ public:
     };
     bool failStart(IOService *provider, const StartProgress &progress);
     virtual void stop(IOService *provider) override;
+    virtual void systemWillShutdown(IOOptionBits specifier) override;
     virtual IOReturn enable(IO80211SkywalkInterface *netif) AIRPORT_LEGACY_OVERRIDE;
     virtual IOReturn disable(IO80211SkywalkInterface *netif) AIRPORT_LEGACY_OVERRIDE;
     virtual IOReturn setHardwareAddress(const void *addr, UInt32 addrBytes) override;
@@ -182,7 +186,12 @@ public:
     bool createMediumTables(const IONetworkMedium **primary);
     void releaseAll();
     void watchdogAction(IOTimerEventSource *timer);
+    void publishRxErrors();
+    uint32_t rxErrorsTick = 0;
+    uint32_t rxErrorsLastSum = 0;
+    bool rxErrorsPublished = false;
     void reportInfraTraffic();   // (-itlinfrastats), non-virtual
+    void reportRoam();   // D5 event 80, non-virtual
     
     virtual SInt32 enableFeature(IO80211FeatureCode, void*) override;
     virtual bool isCommandProhibited(int command) override {
@@ -282,6 +291,16 @@ public:
     // Wi-Fi was asked to start while the card's power was still off (#38); started in setPowerStateOn.
     bool enableAwaitingPowerOn = false;
     uint32_t enableDeferrals = 0;
+#ifdef AIRPORT_WCL
+    bool lidWakeEnabled = false;
+    bool lidRadioWasUp = false;
+    bool lidFirmwareReady = false;
+    bool lidWakeWaiting = false;
+    uint32_t radioOffGeneration = 0; // Explicit Wi-Fi off may arrive outside the PM workloop.
+    uint32_t sleepRadioGeneration = 0;
+    void lidWakeAvailability(bool ready);
+    void restoreLidRadio();
+#endif
     void enableAdapterWhenPowered();
     IOService *pmPolicyMaker = nullptr;
     UInt8 pmPCICapPtr;

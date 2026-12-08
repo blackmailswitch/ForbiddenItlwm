@@ -127,5 +127,40 @@ int main() {
         assert(a.sendAtUS == seq + 9 * kPlanEawUS - kFollowLeadUS && b.sendAtUS == seq + 9 * kPlanEawUS - 12000);
         assert(a.endUS == b.endUS && a.runStartUS == seq + 9 * kPlanEawUS && b.runStartUS == a.runStartUS);
     }
+    // Channel-6 P2P sessions must not preempt a Wi-Fi station on channel 6.
+    assert(ch6SessionAllowed(true, 36));
+    assert(ch6SessionAllowed(true, 1));
+    assert(!ch6SessionAllowed(true, 6));
+    assert(!ch6SessionAllowed(false, 36));
+
+    // AW extension: skipped during Wi-Fi scans; leaves trailing 0s free when the plan has < 2 station entries.
+    {
+        // Scan + Data while scanning: no 0 slots overwritten.
+        uint8_t scanData[16] = {149, 149, 149, 149, 149, 0, 0, 0, 6, 149, 149, 149, 149, 0, 0, 0};
+        const uint8_t before[16] = {149, 149, 149, 149, 149, 0, 0, 0, 6, 149, 149, 149, 149, 0, 0, 0};
+        assert(extendListenerPlan(scanData, 149, 36, true) == 0);
+        assert(memcmp(scanData, before, sizeof(scanData)) == 0);
+
+        // Idle (no explicit station slots, station on 36): extends 8 of 10 zeros, leaving slots 7 and 15 free.
+        uint8_t idle[16] = {149, 149, 149, 0, 0, 0, 0, 0, 6, 149, 149, 0, 0, 0, 0, 0};
+        assert(extendListenerPlan(idle, 149, 36, false) == 8);
+        assert(idle[6] == 149 && idle[7] == 0 && idle[8] == 6 && idle[14] == 149 && idle[15] == 0);
+
+        // Idle on a channel-6 router (only 1 slot has 6): still leaves slots 7 and 15 free.
+        uint8_t idleCh6[16] = {149, 149, 149, 0, 0, 0, 0, 0, 6, 149, 149, 0, 0, 0, 0, 0};
+        assert(extendListenerPlan(idleCh6, 149, 6, false) == 8);
+        assert(idleCh6[7] == 0 && idleCh6[8] == 6 && idleCh6[15] == 0);
+
+        // Plan with >= 2 explicit station slots plus free 0s: extends all 0s while keeping station slots intact.
+        uint8_t mixed[16] = {149, 149, 0, 0, 36, 36, 36, 36, 6, 149, 149, 0, 36, 36, 36, 36};
+        assert(extendListenerPlan(mixed, 149, 36, false) == 3);
+        assert(mixed[2] == 149 && mixed[3] == 149 && mixed[4] == 36 && mixed[11] == 149 && mixed[12] == 36);
+
+        // Wrap-around past slot 15 with no station slots: leaves slot 1 free before slot 2's 6.
+        uint8_t wrap[16] = {0, 0, 6, 149, 149, 149, 149, 149, 149, 149, 149, 149, 149, 149, 149, 0};
+        assert(extendListenerPlan(wrap, 149, 36, false) == 2);
+        assert(wrap[15] == 149 && wrap[0] == 149 && wrap[1] == 0 && wrap[2] == 6);
+    }
+    printf("ch6 station guard and scan-safe AW extension: passed\n");
     return 0;
 }

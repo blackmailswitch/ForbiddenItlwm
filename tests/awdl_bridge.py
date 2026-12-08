@@ -23,6 +23,7 @@ static bool itlAWDLClockState(ItlAWDL::ElectionAdvert *, ItlAWDL::Clock *) { ret
 static volatile uint32_t itlAWDLSelfMetric, itlAWDLSelfCounter, itlAWDLSelfKnown;
 static volatile uint32_t itlAWDLSelfElectionId, itlAWDLSelfElectionIdKnown;
 static void itlSvcNoteMiBuilt() {}
+static void itlAWDLFrameDumpTx(const uint8_t *, size_t, uint64_t) {}   // -itlawdlframedump: off
 static volatile uint32_t itlAWDLUmiPending, itlAWDLUmiGo;
 static volatile int itlAWDLForceMI, itlAWDLLastBuildMI;
 using IOReturn=unsigned;
@@ -46,15 +47,18 @@ static Loop loop; static Loop *_fWorkloop=&loop;
 static bool awdlExtendFrames=false;
 struct ItlAWDLInterface {
     struct FrameConfiguration {
-        struct { unsigned availability_window_length=16,availability_window_period=16; } parameters;
+        struct { unsigned availability_window_length=16,availability_window_period=16,non_election_master=0; } parameters;
         bool hasRequestedTiming=true; uint8_t address[6]={2,0,0,0,0,1};
         size_t templateLength=110; uint8_t staticTLVs[1828]={};
     };
-    unsigned references=0; bool ready=true,malformed=false;
-    bool copyMasterIndication(uint8_t*,size_t,size_t*) { return false; }
+    unsigned references=0; bool ready=true,malformed=false,umi=false; unsigned umiNoted=0;
+    bool copyMasterIndication(uint8_t*,size_t,size_t*,const uint8_t* = nullptr) { return false; }
     bool hasMasterIndication() const { return false; }
-    bool takeUnicastMI(uint8_t*,size_t,size_t*,uint8_t*,uint64_t) { return false; }
-    void noteUnicastMISent() {}
+    bool takeUnicastMI(uint8_t *out,size_t cap,size_t *written,uint8_t *peer,uint64_t,const uint8_t* = nullptr) {
+        if(!umi || cap<4) return false;
+        out[0]=254; out[1]=1; out[2]=0; out[3]=0; *written=4; memset(peer,0xaa,6); return true;
+    }
+    void noteUnicastMISent() { assert(references>0); ++umiNoted; }
     void retain() { ++references; } void release() { assert(references);--references; }
     IOReturn copyFrameConfiguration(FrameConfiguration *p) {
         if(!ready) return kIOReturnNotReady;
@@ -89,6 +93,17 @@ int main() {
             assert(ItlAWDL::read16(packet->bytes+22)==16);
             mbuf_freem(packet);
         } else assert(status!=0 && !packet && !storage.frees);
+    }
+    // UMI path: interface stays retained across noteUnicastMISent(), and is released on exit.
+    {
+        failAlloc=false;
+        AirportItlwm controller;ItlAWDLInterface interface;controller.fAWDLInterface=&interface;
+        interface.umi=true; itlAWDLUmiPending=1; itlAWDLUmiGo=1;
+        storage={};mbuf_t packet=nullptr;
+        assert(controller.buildAWDLSyncProbe(&packet,12000000)==0 && packet && interface.umiNoted==1);
+        assert(!interface.references);
+        mbuf_freem(packet);
+        itlAWDLUmiPending=0; itlAWDLUmiGo=0;
     }
     puts("native sync bridge construction/header ownership: passed (host mocks only)");
 }

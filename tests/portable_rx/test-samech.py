@@ -39,6 +39,8 @@ struct iwx_mac_ctx_cmd { uint32_t id_and_color,action,mac_type,tsf_id; uint8_t n
 enum { IWX_FW_CTXT_ACTION_ADD=1,IWX_FW_CTXT_ACTION_MODIFY=2,IWX_FW_CTXT_ACTION_REMOVE=3,IWX_FW_MAC_TYPE_LISTENER=4,IWX_FW_MAC_TYPE_P2P_DEVICE=6,IWX_FW_MAC_TYPE_P2P_STA=7,IWX_TSF_ID_B=1,IWX_MAC_CONTEXT_CMD=77,kAwdlCoexMacId=1,kCoexBaTxAsking=1,kCoexBaTxAgreed=2 };
 enum { IWX_MAC_FILTER_IN_PROMISC=1,IWX_MAC_FILTER_IN_CONTROL_AND_MGMT=2,IWX_MAC_FILTER_ACCEPT_GRP=4,IWX_MAC_FILTER_IN_BEACON=64,IWX_MAC_FILTER_IN_PROBE_REQUEST=4096 };
 static bool awdlCoexAddrKnown=true,awdlCoexBaFilterOff=false,awdlCoexBaTxEnabled=true,awdlCoexPromiscLive=false,awdlCoexPromiscUncertain=false;
+// -itlslotdiag is off in this harness; the MAC command only notes filter changes when it is on.
+static bool awdlSlotDiag=false; static struct { void noteEvent(uint64_t,char,uint8_t){} } awdlSlotDiagState;
 static uint32_t awdlCoexToken=1;static unsigned awdlCoexFilter=3;
 static uint8_t awdlCoexAddr[6]={2,1,2,3,4,6},etherbroadcastaddr[6]={255,255,255,255,255,255};
 static ieee80211_channel own;static ieee80211_channel *awdlCoexOwnChan=&own;
@@ -116,9 +118,24 @@ import hashlib
 # adds a session-protection tap for the follower's own sessions (-itlschedsp): their starts and ends, a failed start
 # (status 0) opening no window, each start timed against its plan run (ITLAWDLSchedStartVsRun); and restart counts
 # at the init_task sites only with -itlfwcrashrec. The next release adds only the generation of the last successful
-# listener session start (awdlSchedStartedGen), which the overlap exceptions wait for.
-a=s.index('iwx_rx_pkt(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='4adbe847d5cd3b4ca77a0918e5f3cefed5c6d6f727cbb330e05efb47f057a66e'
-a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='761fc4d25edb443d274e376efdd0a7011f20cd0b2f408de292f0ed16a5f38470'
+# listener session start (awdlSchedStartedGen), which the overlap exceptions wait for. Then a frame-release
+# notification for a cleared or unused reorder entry is dropped instead of released (added lines only). -itlschedsecond's
+# itlsecondvar 1 notes when the follower's last session ended (awdlSchedSpEndedUS, one added line).
+# -itlslotdiag: the session-protection handler also records each plan run's planned and confirmed window and the
+# receive filter/station state at its start and end (added lines only; the session bookkeeping is unchanged).
+# Sonoma's native scan dispatch now owns terminal notifications by UID. It is tested
+# by native_scan_notifications.py. Removing just those non-WCL blocks must leave
+# the WCL receive dispatcher exactly unchanged.
+import re
+a=s.index('iwx_rx_pkt(struct');b=s.index("\nvoid ItlIwx::",a)
+wcl_dispatch=re.sub(r'#ifndef AIRPORT_WCL\n.*?#endif\n','',s[a:b],flags=re.S)
+assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='6413a7f4d3d4d89b364bdbf0b3f51bcb429c399311c0b2ffa00078a18c977589'
+# iwx_rx_mpdu_mq: the next release adds only a read-only per-antenna signal tap (ITLAWDLChainRssi) after the RSSI,
+# and a read-only count of A-MSDU subframes with AWDL's BSSID inside the existing A-MSDU branch (ITLAWDLAmsduRx).
+# -itlrxdiag adds read-only counts of the frames already dropped as too short or failing hardware decryption.
+# The promiscuous listener's encrypted and too-short frames are dropped before those checks count them, with the
+# same rule as iwx_rx_frame's receive isolation (awdlCoexListenerFrame, tests/awdl_scan_visibility.py).
+a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='72cba63050902e8156a4d30627a06972e2173b1b619795488176572efa358c05'
 # iwx_rx_frame: 0.6.0 adds only the phone's 5 GHz channel tracking from its TLV 18 sequence (PR #21). The AWDL
 # scheduler adds, each behind its own flag: frame counts while the follower runs (-itlschedsp); each peer's election v2
 # and sync TLV for the election (-itlschedclock), with the frame's RSSI, band and version (-itlschedelecrssi,
@@ -130,5 +147,40 @@ a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib
 # a peer's DELBA and data are matched to that peer's slot (ItlAWDL::addedSlotFor) instead of the one BA peer: the same
 # peer with one slot, the only change without -itlawdlmultipeer. Then an ADDBA answer to our request and a DELBA of our
 # send session are matched to the sending peer's slot and its own request count (slot 0's as before). Then a further
-# slot's peer's sync frames and data feed that slot's own schedule (added lines only).
-a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='8eb501a03bdb4cd553700527d90f2657f6c004d6b86abb498d8704c38e1b2e36'
+# slot's peer's sync frames and data feed that slot's own schedule (added lines only). Then every device's 5 GHz
+# AirDrop channel is noted for ITLAWDLPeerChannels (#45, diagnostics only; added lines only). Then a DELBA also finds
+# a slot whose station is being added (ownedSlotFor), and only unicast QoS data to us with TID 0-7 keeps a receive
+# session alive.
+# Mixed-channel listen experiment: confirmed second-channel RX learns peers and delivers data; home-channel
+# timing calibration and BA setup remain unchanged. Receive address and length checks are unchanged.
+# Step 2b (-itlschedsecondtx only): sync frames heard during an executed second-channel visit also keep the peers'
+# schedules (still home presence; timing checked against the second channel's entries, never calibrated there).
+# Step 2d (-itlschedsecondsync only): Block Ack requests, teardowns and answers are also accepted when heard during
+# an executed second-channel visit (the frame's own channel); the home-channel condition is unchanged.
+# -itlawdlamsdutx (A-MSDU send, step A2): our send agreement keeps the answer's A-MSDU bit per slot and clears it on
+# a DELBA of that session (added lines only; the answer's matching and every receive check are unchanged).
+# Both merged for 0.7.0-alpha.4 (second-channel steps 2b-2d and the A-MSDU send agreement).
+# After 0.7.0-alpha.4: while a scan runs, beacons and probe responses are no longer dropped by channel 6's handle
+# or the listener's promiscuous receive, so networks on 6 and on the listener's channel reach macOS's scan
+# (added condition only; AWDL's hand-off and every receive check are unchanged).
+# -itlslotdiag: AWDL action frames and data to us or to a group are counted by plan entry, and unicast to us by the
+# receive filter's state (added lines only; every receive check and the hand-off are unchanged).
+# ITLAWDLPeerTraffic: a further count, channel and width per slot for bulk data from a known peer (added lines
+# only; every receive check and the hand-off are unchanged).
+# #119: the scan exception reads macOS's in-progress scan (ic_wcl_scan_requested) instead of the request's type
+# (one condition swapped; every receive check and the hand-off are unchanged).
+# -itlawdlframedump: a copy of each heard AWDL sync frame is kept for the registry (added lines only; every receive
+# check and the hand-off are unchanged).
+# -itlscandiag: each beacon and probe response heard while macOS's scan runs is counted by channel and by the
+# name asked for (added lines only; every receive check and the hand-off are unchanged).
+# -itlpeercache: unicast data from a known peer to the Mac's own address also records its time on the peer slot
+# (dataRxUS), for IO80211's per-peer activity time (one added statement; every receive check and the hand-off are
+# unchanged).
+# -itlpeercache, first contact: the same unicast data also records its time on the peer's heard entry
+# (awdlCoexPeerData), so a peer without a station is cached too (two added lines; every receive check and the
+# hand-off are unchanged).
+# -itlawdlframedump: the heard-frame ring is reached through the allocated store (awdlFrameDumpStore->rx), made
+# only with the flag (one line changed; every receive check and the hand-off are unchanged).
+# The receive isolation's listener test moves into awdlCoexListenerFrame, shared with iwx_rx_mpdu_mq (same rule;
+# tests/awdl_scan_visibility.py runs it).
+a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='3e9ec82fe650681ac01234e625d0390bf0f1fa584440cfff61875ad44f5ce56a'

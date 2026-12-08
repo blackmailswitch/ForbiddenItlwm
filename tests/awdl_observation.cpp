@@ -584,12 +584,35 @@ int main() {
         assert(offset==len);
         assert(!count[4] && count[18]==1 && count[5]==1 && count[7]==1 && count[24]==1);
         assert(count[16]==1 && count[6]==1 && count[21]==1);
-        assert(len==(43+13+12+5)+peerTLVPrefixBytes+peerTLVSuffixBytes);
+        assert(len==(43+6+13+12+5)+peerTLVPrefixBytes);                          // macOS's 7, none added
         const uint8_t *cs=out+24;assert(cs[0]==18 && cs[9]==6 && cs[10]==0x51);   // ours, channel 6
         assert(out[0]==5 && out[14]==65);                                         // metric from TLV 24
         const uint8_t *body=out+peerTLVPrefixBytes;                               // services unchanged
-        assert(body[0]==24 && body[43]==16 && body[46]==0xa1 && body[56]==6 && body[59]==0x66);
+        assert(body[0]==24 && body[43]==7 && body[46]==0x77 && body[48]==0x77);   // macOS's 7 in its place
+        assert(body[49]==16 && body[52]==0xa1 && body[62]==6 && body[65]==0x66);
         (void)kept;
+        // Election v2 master counter: our own counter from this template when we are the master; the
+        // elected master's otherwise.
+        {
+            uint8_t e[200];size_t el=0;
+            e[0]=24;e[1]=40;e[2]=0;memset(e+3,0,40);write32(e+3+36,9);el=43;
+            uint8_t o[400];size_t ol=0;
+            ElectionAdvert self{};memcpy(self.master,own,6);memcpy(self.sync,own,6);self.masterCounter=8;
+            assert(buildMasterIndicationTLVs(e,el,own,o,sizeof(o),&ol,6,0,false,nullptr,&self));
+            const uint8_t *v=o+peerTLVPrefixBytes+3;assert(read32(v+12)==9);
+            ElectionAdvert other=self;other.master[5]^=1;other.masterCounter=8;
+            assert(buildMasterIndicationTLVs(e,el,own,o,sizeof(o),&ol,6,0,false,nullptr,&other));
+            assert(read32(v+12)==8);
+        }
+        // Sync frame stamps: channel in the sync TLV, phy TX time; anything else is refused.
+        {
+            uint8_t f[60]={};f[0]=0xd0;f[24]=0x7f;f[40]=4;f[41]=6;f[43]=149;f[46]=149;
+            assert(setSyncFrameChannel(f,sizeof(f),6) && f[43]==6 && f[46]==6);
+            assert(setSyncFramePhyTime(f,sizeof(f),0x01020304) && read32(f+32)==0x01020304);
+            assert(!setSyncFrameChannel(f,46,6) && !setSyncFrameChannel(f,sizeof(f),0));
+            f[40]=5;assert(!setSyncFrameChannel(f,sizeof(f),44) && f[43]==6);f[40]=4;
+            f[24]=0;assert(!setSyncFramePhyTime(f,sizeof(f),1) && !setSyncFrameChannel(f,sizeof(f),44));
+        }
         // Kept only when well formed: a complete TLV run with election v2.
         assert(masterIndicationWellFormed(mi,n));
         assert(!masterIndicationWellFormed(mi,n-1) && !masterIndicationWellFormed(mi,n+1));

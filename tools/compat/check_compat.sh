@@ -57,6 +57,12 @@ OS_MAJOR=${OS_VER%%.*}
 OFFLINE_BUILDS="25G332 25G342"
 if [ "$OS_BUILD" = "$TESTED_BUILD" ]; then
     pass "Same build as the tested one ($TESTED_VERSION, $TESTED_BUILD)."
+elif [ "$OS_BUILD" = "25G422" ]; then
+    pass "macOS $OS_VER ($OS_BUILD, a 26.7.4 beta): on the list from 0.7.0-alpha.3, from a user's check-my-mac report;"
+    warn "the final 26.7.4 may be another build. 0.7.0-alpha.2 and older keep AirDrop off here."
+elif [ "$OS_BUILD" = "25G416" ]; then
+    pass "macOS $OS_VER ($OS_BUILD): on the list from 0.7.0-beta.3, from a user's check-my-mac report;"
+    warn "0.7.0-beta.2 and older keep AirDrop off here unless -itlawdlanybuild is set."
 elif [ "$OS_BUILD" = "25G229" ] || [ "$OS_BUILD" = "25G330" ]; then
     pass "macOS $OS_VER ($OS_BUILD): its Wi-Fi stack was checked offline and is supported from 0.7.0-alpha.2;"
     warn "0.7.0-alpha.1 and older keep AirDrop off here. See the bluetoothd check below."
@@ -282,7 +288,21 @@ LILU=$(kext_version as.vit9696.Lilu)
 IBTUNI=$(printf '%s\n' "$KEXTS" | awk '$1 ~ /IntelBTUnified$/ { gsub(/[()]/, "", $2); print $2; exit }')
 if [ -n "$IBTUNI" ]; then
     info "IntelBTUnified $IBTUNI is loaded. It replaces IntelBluetoothFirmware, IntelBTPatcher and BlueToolFixup."
-    warn "IntelBTUnified includes IntelBTPatcher's USB hook, which BTLEAdvFixup also uses with -btleadv, and Lilu panics when two plugins hook the same function. For AirDrop, use IntelBluetoothFirmware, BlueToolFixup and BTLEAdvFixup instead."
+    # From IntelBTUnified 1.1.0, -ibtupatchoff leaves out its IntelBTPatcher hook (#139), so BTLEAdvFixup is the only
+    # plugin routing it (BTLEAdvHookRouted 1). Without the flag both route it: Lilu panics, or from BTLEAdvFixup 0.9.11
+    # BTLEAdvFixup leaves the hook to the plugin that loaded first (BTLEAdvHookRouted 2) and its own HCI fixes are off.
+    IBTU_OFF=0
+    case " $(sysctl -n kern.bootargs 2>/dev/null) " in *" -ibtupatchoff "*) IBTU_OFF=1;; esac
+    HOOKROUTED=$(ioreg -l -w0 -d 1 2>/dev/null | sed -n 's/.*"BTLEAdvHookRouted" = \([0-9]*\).*/\1/p' | head -1)
+    if [ -z "$BTLEADV" ]; then
+        :
+    elif [ "$IBTU_OFF" -eq 0 ]; then
+        warn "IntelBTUnified includes IntelBTPatcher's USB hook, which BTLEAdvFixup also uses with -btleadv, and Lilu panics when two plugins hook the same function. From IntelBTUnified 1.1.0, add -ibtupatchoff to boot-args and load IntelBTUnified before BTLEAdvFixup; with older versions, use IntelBluetoothFirmware, BlueToolFixup and BTLEAdvFixup instead."
+    elif [ -n "$HOOKROUTED" ] && [ "$HOOKROUTED" != "1" ]; then
+        warn "-ibtupatchoff is set, but BTLEAdvHookRouted is $HOOKROUTED, not 1, so BTLEAdvFixup's Bluetooth command fixes aren't running. Check that IntelBTUnified is 1.1.0 or later and loads before BTLEAdvFixup."
+    else
+        pass "-ibtupatchoff is set, so IntelBTUnified leaves the USB hook to BTLEAdvFixup."
+    fi
 else
     [ -n "$IBTFW" ] && pass "IntelBluetoothFirmware $IBTFW is loaded." || warn "IntelBluetoothFirmware isn't loaded."
     [ -n "$BTFIX" ] && pass "BlueToolFixup $BTFIX is loaded." || warn "BlueToolFixup isn't loaded (needed for third-party Bluetooth on recent macOS)."
@@ -368,10 +388,12 @@ NEARBY=$(printf '%s\n' "$SP" | awk '/Other Local Wi-Fi Networks:/ { on=1; next }
 NO_149=" AF AI AN AW AZ BL BT BY DZ EG ET FO GE GF GI GL GP IM IR JP KH LS MA MF MQ MR MW PF PM RE SA SM SR TD TN TR UZ VA VC WF WS YE YT ZW "
 NARROW_149=" CF KE GU KP SV "
 CC_OVERRIDE=$(sysctl -n kern.bootargs 2>/dev/null | tr ' ' '\n' | sed -n 's/^itlwm_cc=//p' | head -1)
-
 if [ -n "$CC_OVERRIDE" ]; then
-    warn "Boot argument itlwm_cc=$CC_OVERRIDE is set. It only changes the code macOS shows; the firmware's channel map"
-    warn "is unchanged, and this project doesn't use overrides. Remove it so the check reads the firmware's own code."
+    CC_OVERRIDE_UP=$(printf '%s' "$CC_OVERRIDE" | tr '[:lower:]' '[:upper:]')
+    info "Boot argument itlwm_cc=$CC_OVERRIDE is set: macOS uses $CC_OVERRIDE_UP; the card itself learns the country from nearby networks."
+    [ -n "$CC" ] && info "Country Code reported by system_profiler: $CC"
+    warn "Regulatory notice: only set itlwm_cc to the country you are physically in. Using another country's code"
+    warn "can cause AirDrop or Wi-Fi to pick channels that are not permitted where you are."
 fi
 if [ -z "$SP" ]; then
     warn "macOS returned no Wi-Fi details (is Wi-Fi on?)."
@@ -448,8 +470,9 @@ info "Channels 149 and 44 also depend on the country's radio laws. Even after it
 info "decides, and in some countries (Japan and Turkey, for example) Wi-Fi isn't allowed on 149 to 161 at all."
 case "${CH149_STATE:-}" in
     no-country)
-        info "What helps: be near networks that advertise their country (most home and office routers do)."
-        info "In the project's tests an iPhone's Personal Hotspot, switched on nearby (not joined), also taught the firmware.";;
+        info "What helps: be near networks that advertise their country (most home and office routers do), or set"
+        info "itlwm_cc=<your country> in boot-args. In the project's tests an iPhone's Personal Hotspot, switched on"
+        info "nearby (not joined), also taught the firmware.";;
 esac
 
 # ---------------------------------------------------------------- AirDrop runtime
@@ -458,12 +481,20 @@ if [ -n "$MARKER" ]; then
     REG=$(ioreg -l -w0 2>/dev/null | grep -oE '"ITLAWDLCoex(Channel|OwnWidth|CountryLearned|CountryNotices|CountryAnswers|CountryFailures|RefusedReason|MultiState|Added|Gate|AssumeZero|Peer5GHz)" = [^,}]*' | sort -u)
     get() { printf '%s\n' "$REG" | sed -n "s/^\"ITLAWDLCoex$1\" = //p" | head -1 | tr -d '"'; }
     CH=$(get Channel); W=$(get OwnWidth); CL=$(get CountryLearned); ADDED=$(get Added); P5=$(get Peer5GHz)
+    COUNTRY_NOTE="country learned: ${CL:-?}"
+    if [ "$CC_OVERRIDE_ACCEPTED" = "1" ]; then
+        if [ -n "$CC_OVERRIDE" ]; then
+            COUNTRY_NOTE="country override: ${CC_OVERRIDE_ACTIVE:-$CC_OVERRIDE}"
+        else
+            COUNTRY_NOTE="country from macOS: ${CC_OVERRIDE_ACTIVE:-?}"
+        fi
+    fi
     if [ -z "$ADDED" ]; then
         warn "No listener status yet. Join a Wi-Fi network and wait a minute, then run this again."
     elif { [ "$CH" = "149" ] || [ "$CH" = "44" ]; } && [ "$W" = "80" ]; then
-        pass "Listener on channel $CH at 80 MHz (country learned: ${CL:-?}). This is the fast mode."
+        pass "Listener on channel $CH at 80 MHz ($COUNTRY_NOTE). This is the fast mode."
     elif [ "$CH" = "149" ] || [ "$CH" = "44" ]; then
-        info "Listener on channel $CH at ${W:-?} MHz (country learned: ${CL:-?})."
+        info "Listener on channel $CH at ${W:-?} MHz ($COUNTRY_NOTE)."
     elif [ "$CH" = "6" ]; then
         warn "Listener on channel 6 at 20 MHz. The firmware hasn't opened channel 149 or 44 yet, usually because no"
         warn "nearby network has told it the country. AirDrop is very slow or fails on channel 6."
@@ -476,7 +507,11 @@ if [ -n "$MARKER" ]; then
             1) info "Your iPhone's latest schedule names neither 149 nor 44.";;
         esac
         NOTICES=$(get CountryNotices); ANSWERS=$(get CountryAnswers)
-        if [ "$CL" = "Yes" ] && [ "$CH" != "149" ] && [ "$CH" != "44" ]; then
+        if [ "$CC_OVERRIDE_ACCEPTED" = "1" ] && [ -n "$CC_OVERRIDE" ]; then
+            pass "The firmware country is locked to ${CC_OVERRIDE_ACTIVE:-$CC_OVERRIDE} via itlwm_cc=$CC_OVERRIDE."
+        elif [ "$CC_OVERRIDE_ACCEPTED" = "1" ]; then
+            pass "The firmware country is set to ${CC_OVERRIDE_ACTIVE:-?} from macOS's country code."
+        elif [ "$CL" = "Yes" ] && [ "$CH" != "149" ] && [ "$CH" != "44" ]; then
             warn "The firmware learned a country this boot but still keeps the listener off channels 149 and 44. Its"
             warn "rules for this country don't allow AirDrop there, and the driver accepts that."
         elif [ "$CL" = "Yes" ]; then
@@ -512,10 +547,17 @@ if [ -n "$MARKER" ]; then
     EXPERIMENTAL=""
     SIMULATION=""
     for t in $ARGS; do
-        case "$t" in itlawdlsched=*|itlsched*|-itlsched*|-btleadvnodupfilter|-itlawdlmultipeer|-itlawdlpeerhandoff|-itlawdlstatest) EXPERIMENTAL="$EXPERIMENTAL $t";; esac
+        case "$t" in itlsched*|-itlsched*|-btleadvnodupfilter|-itlawdlmultipeer|-itlawdlpeerhandoff|-itlawdlstatest|-itlawdlamsdurx|-itlwmwpa3) EXPERIMENTAL="$EXPERIMENTAL $t";; esac
         case "$t" in itlsim*|-itlsim*) SIMULATION="$SIMULATION $t";; esac
     done
     [ -n "$EXPERIMENTAL" ] && info "Experimental boot flags set:$EXPERIMENTAL. Mention them when you report a result."
+    # From 0.7.0-beta.1 the AirDrop scheduler is on by default (itlawdlsched=0 or -itlawdlnosched turn it off).
+    SCHED=$(ioreg -l -w0 -d 1 2>/dev/null | sed -n 's/.*"ITLAWDLSchedStatus" = "\([^"]*\)".*/\1/p' | head -1)
+    case "$SCHED" in
+        on*) info "AirDrop scheduler: $SCHED";;
+        off*) info "AirDrop scheduler: $SCHED";;
+        FALLBACK*) warn "AirDrop scheduler fell back to the firmware's own timing: $SCHED";;
+    esac
     [ -n "$SIMULATION" ] && warn "Test-only simulation flags set:$SIMULATION. They fake the Wi-Fi width or AirDrop's channel; remove them for normal use."
     # macOS ignores the whole boot-args line when it is 1024 characters or longer.
     [ "${#ARGS}" -ge 1024 ] && fail "boot-args is ${#ARGS} characters long; macOS ignores all of it from 1024. Shorten it."
@@ -563,9 +605,11 @@ head1 "7. Network stack (QUIC for AirDrop)"
 # (net.link.generic.system.enable_netagent = 0). Network.framework then falls back from Skywalk
 # channel flows to plain sockets, QUIC's pacer stops working, and AirDrop's QUIC transfers degrade
 # (sharingd logs "quic_time_delta start time X is after end time Y" many times per transfer).
-# On Tahoe (kernel 25.6) OpenCore's PowerTimeoutKernelPanic quirk causes this by itself: it rewrites
-# the kernel string "com.apple" to "not.apple", and pf's anchor check uses the same string, so the
-# stock /etc/pf.conf (anchor "com.apple/*") counts as custom rules.
+# OpenCore's PowerTimeoutKernelPanic quirk causes this by itself: it rewrites the kernel string
+# "com.apple" to "not.apple", and pf's anchor check uses the same string, so the stock /etc/pf.conf
+# (anchor "com.apple/*") counts as custom rules. On kernel 25.6 the inline patch applies and the
+# rewrite only hits the power-state check; on older kernels it can miss, OpenCore falls back to the
+# bare string replacement, and pf breaks as well (seen on Sequoia 15.8.1, kernel 24.6.0).
 FILTER_STATE=$(sysctl -n net.filter_state 2>/dev/null)
 NETAGENT=$(sysctl -n net.link.generic.system.enable_netagent 2>/dev/null)
 NET_STACK=""
@@ -578,6 +622,12 @@ elif [ "$NETAGENT" = "0" ] && printf '%s' "$FILTER_STATE" | grep -q pf; then
     if [ "${OS_MAJOR:-0}" -ge 26 ] 2>/dev/null; then
         warn "Most likely cause on Tahoe: OpenCore Kernel > Quirks > PowerTimeoutKernelPanic. If your hackintosh"
         warn "doesn't need it (it stops a panic when a driver is slow to change power state), set it to false and reboot."
+    else
+        warn "Same cause on older macOS too: OpenCore Kernel > Quirks > PowerTimeoutKernelPanic. When the inline"
+        warn "patch doesn't fit the kernel, OpenCore rewrites the kernel string \"com.apple\" to \"not.apple\", and pf's"
+        warn "anchor check uses that string, so the stock pf.conf counts as custom rules. The boot log shows it:"
+        warn "  OCAK: No inline power state patch - ... trying fallback, then OCAK: [OK] Patch success power state"
+        warn "If your hackintosh boots and sleeps fine without the quirk, set it to false and reboot."
     fi
     info "Other causes: your own pf rules or a firewall app that loads pf anchors."
 elif [ "$NETAGENT" = "0" ]; then

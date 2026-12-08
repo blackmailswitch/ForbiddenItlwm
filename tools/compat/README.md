@@ -8,6 +8,8 @@ These scripts are for testers. None of them changes your system's settings or fi
 | `collect_hw_macos.sh` | macOS | Writes a hardware report for adding or debugging support |
 | `collect_hw_linux.sh` | Linux | Writes a richer hardware report, from a Linux live USB on the same laptop, for cards the driver doesn't support yet |
 | `airdrop_measure.sh` | macOS | Measures AirDrop transfer speed and connect times in both directions, from macOS's own AirDrop log |
+| `awdl_frame_dump.py` | macOS | Decodes `ITLAWDLFrameDumpTx`/`Rx` (collected with `-itlawdlframedump`), printing sync and election fields with shortened addresses and no device names |
+| `awdl_frame_capture.py` | macOS | Saves every AirDrop sync frame the Mac builds, for minutes, to a JSON-lines file (needs `-itlawdlframedump`). The file holds the Mac's AirDrop address and name, so keep it local |
 
 ## 1. Check
 
@@ -23,7 +25,7 @@ It also checks channels 149 and 44 and the country:
 - **Your network:** which channel your Wi-Fi network is on.
 - **Nearby networks:** how many nearby networks macOS lists, and how many are on 149 to 165.
 - **With the AirDrop build running,** also whether the firmware learned a country this boot, which 5 GHz channel the iPhone uses (once it has been heard), and why the firmware refused the listener's channel if it did.
-- **Network stack (section 7):** whether pf has turned off macOS's user-space network path, which can slow AirDrop's QUIC transfers. On Tahoe, OpenCore's PowerTimeoutKernelPanic quirk causes it.
+- **Network stack (section 7):** whether pf has turned off macOS's user-space network path, which can slow AirDrop's QUIC transfers. On Tahoe and Sequoia, OpenCore's PowerTimeoutKernelPanic quirk causes it.
 
 The check prints your country code on screen. Leave it out if you paste the output somewhere public.
 
@@ -41,16 +43,16 @@ What the verdict means:
 | --- | --- | --- |
 | Tested | AX211 | The card this was developed on |
 | Reported working | AX210, AX411 class (AX1690i), AX201 on Ice, Comet or Tiger Lake, AX200 | Users report AirDrop working (see [docs/TESTED-HARDWARE.md](../../docs/TESTED-HARDWARE.md#user-reports)) |
-| Close relative | AX201/AX203, AX101 or 9560-class radios on Alder Lake and newer | Same family and firmware generation as the AX211. One AX201 there works with iPads, but not yet with an iPhone ([#45](https://github.com/retropineaple/ForbiddenItlwm/issues/45)); on one AX101 the firmware keeps restarting with AirDrop on ([#97](https://github.com/retropineaple/ForbiddenItlwm/issues/97)) |
+| Close relative | AX201/AX203, AX101 or 9560-class radios on Alder Lake and newer | Same family and firmware generation as the AX211. One AX201 there works with iPads and, from 0.7.0-beta.1, an iPhone ([#45](https://github.com/retropineaple/ForbiddenItlwm/issues/45)); on one AX101 the firmware keeps restarting with AirDrop on ([#97](https://github.com/retropineaple/ForbiddenItlwm/issues/97)) |
 | Older family | AX101, and 9560/9461/9462 on Ice, Comet or Tiger Lake | Older code paths. On a 9461 the listener runs and hears an Apple device, but no transfer is reported yet ([#87](https://github.com/retropineaple/ForbiddenItlwm/issues/87)). One-antenna cards (AX101, 9461, 9462) need more work |
 | Large port | 7260, 7265, 3160, 3165, 3168, 8260, 8265, 9260, and the 9560/9461/9462 on Coffee and Cannon Lake | Not supported |
 | Unsupported | Pre-2013 cards, Wi-Fi 7 (BE200, BE201), Meteor Lake CNVi | Not supported |
 
 Two things stop it working whatever the card:
-- **The macOS build.** With the Tahoe kexts, AirDrop starts on macOS 26.7.1 (25G241), 26.7.2 (25G332) and 26.7.3 (25G342). With the Sequoia kexts, on 15.8 (24H23) and 15.8.3 (24H241), and on 15.8.1, 15.8.2 and other 15.8.x builds without the announcement copy. With the Sonoma kexts (test build), on 14.8.9 (23J631). From 0.7.0-alpha.2 also on 26.7 (25G229), 25G330, 15.8.1 (24H32) and 15.8.2 (24H230, 24H232) with the announcement copy, 15.7.3 (24G419), 15.7.4 (24G517), 15.7.8 (24G824), 15.7.9 (24G830), 14.8.3 (23J220), 14.8.4 (23J319), 14.8.7 (23J520) and 14.8.8 (23J620). On other builds the driver keeps AirDrop off and works as plain Wi-Fi. The check also tests whether BTLEAdvFixup's patterns for your macOS version (taken from 26.7.1, 26.7.3 and 26.7.2's own site, 15.8.3 or 14.8.9; 26.7.3's set covers the rest of 26.7.2, and the Sequoia set also matches 15.8 and 15.8.2) match your `bluetoothd`.
+- **The macOS build.** With the Tahoe kexts, AirDrop starts on macOS 26.7.1 (25G241), 26.7.2 (25G332) and 26.7.3 (25G342). With the Sequoia kexts, on 15.8 (24H23) and 15.8.3 (24H241), and on 15.8.1, 15.8.2 and other 15.8.x builds without the announcement copy. With the Sonoma kexts (test build), on 14.8.9 (23J631). From 0.7.0-alpha.2 also on 26.7 (25G229), 25G330, 15.8.1 (24H32) and 15.8.2 (24H230, 24H232) with the announcement copy, 15.7.3 (24G419), 15.7.4 (24G517), 15.7.8 (24G824), 15.7.9 (24G830), 14.8.3 (23J220), 14.8.4 (23J319), 14.8.7 (23J520) and 14.8.8 (23J620), and from 0.7.0-alpha.3 on the 26.7.4 beta (25G422), from a user's report (the final 26.7.4 isn't covered), and from 0.7.0-beta.3 on 26.7.3's later build (25G416), also from a user's report. On other builds the driver keeps AirDrop off and works as plain Wi-Fi. The check also tests whether BTLEAdvFixup's patterns for your macOS version (taken from 26.7.1, 26.7.3 and 26.7.2's own site, 15.8.3 and the 15.7.x set, or 14.8.9 and 14.8.7's own sites; 26.7.3's set covers the rest of 26.7.2, the Sequoia set also matches 15.8, 15.8.1 and 15.8.2, and the Sonoma set 14.8.8) match your `bluetoothd`.
 - **Bluetooth.** AirDrop finds devices over Bluetooth LE first, so it needs a working Intel Bluetooth controller.
 
-A good card can still be slow. The firmware opens channel 149 or 44, the fast mode, only after a nearby network tells it which country it is in. Until then the driver falls back to channel 6, which is very slow. Most home and office routers advertise their country. In the project's tests, an iPhone's Personal Hotspot switched on nearby (without joining it) also taught the firmware. Where the firmware marks 149 to 161 passive (China, for example), 0.5.0 uses them once it has heard a network's beacon there. Otherwise the driver follows the firmware's choice, and setting `itlwm_cc` doesn't help: it only changes the code macOS displays.
+A good card can still be slow. The firmware opens channel 149 or 44, the fast mode, only after a nearby network tells it which country it is in (standard Intel LAR; `itlwm_cc` sets only the country macOS uses, not the card's, see [BOOT-FLAGS](../../docs/BOOT-FLAGS.md#setting-your-country-itlwm_cc)). Until then the driver falls back to channel 6, which is very slow. Most home and office routers advertise their country. In the project's tests, an iPhone's Personal Hotspot switched on nearby (without joining it) also taught the firmware. Where the firmware marks 149 to 161 passive (China, for example), 0.5.0 uses them once it has heard a network's beacon there. Only set `itlwm_cc` to the country you are physically in; the firmware still enforces that country's built-in rules.
 
 **User reports:** users have reported AirDrop working with the AX201 (Tahoe 26.7.1 and 26.7.3, Sequoia 15.8.1 to 15.8.3, and on channel 44 in Japan), AX211s in other machines (26.7.1, 26.7.3), the AX210 (26.7.2, 26.7.3, Sequoia 15.8.1), an AX1690i (26.7.2) and the AX200 (Sequoia 15.6). The project hasn't verified these reports. See [docs/TESTED-HARDWARE.md](../../docs/TESTED-HARDWARE.md#user-reports).
 
@@ -66,7 +68,7 @@ Leave it running, then send and receive files with AirDrop. For each transfer it
 
 - **Mac → iPhone:** macOS's own timings for the connection (HELLO) and the request (ASK, which includes the iPhone accepting), and the total time.
 - **iPhone → Mac:** the time from the first connection the iPhone opens to its request, and from the request to the end of the data. The moment you tap the Mac on the iPhone isn't visible on the Mac, so the time before that first connection isn't counted.
-- With ForbiddenItlwm's AirDrop build running, it also prints the listener's channel, the block-ack state and how many of the iPhone's 16 time slots it spends on our channel.
+- With ForbiddenItlwm's AirDrop build running, it also prints the listener's channel, the block-ack state, how many of the iPhone's 16 time slots it spends on that channel, each device's slot and the scheduler's state, keeping concurrent transfers apart.
 
 It prints and saves only sizes, speeds and timings: no file names, device names or addresses.
 

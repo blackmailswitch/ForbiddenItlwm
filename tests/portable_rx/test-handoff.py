@@ -22,7 +22,10 @@ h=r'''
 struct Ring{int queued=0;};struct SC{Ring txq[4];int gen=7;};
 static SC hardware;
 static ItlAWDL::PeerHandoff awdlCoexPeerHandoff;
-static uint32_t awdlCoexToken=8,awdlCoexPeerHandoffErrors,awdlCoexPeerHandoffRetired;
+static uint32_t awdlCoexToken=8,awdlCoexPeerHandoffErrors,awdlCoexPeerHandoffRetired,awdlCoexPeerHandoffLastSlot;
+static ItlAWDL::BoundedFifo<int,4> awdlPeerHold[ItlAWDL::kMaxPeerSlots];
+static uint32_t awdlPeerTableEpoch(){uint32_t sum=0;for(unsigned i=0;i<awdlPeerSlotsUsable;++i)sum+=awdlPeers[i].epoch;return sum;}
+static int removedSlot=-1;
 static bool enabled=true,known=true;
 static int awdlCoexQueue=1,softwareQueued;
 static int removeBehavior,removeCalls;
@@ -32,13 +35,13 @@ static unsigned itlAWDLTransmitQueued(void*){return softwareQueued;}
 static void*getController(){return nullptr;}
 static bool awdlCoexPeerKnown(const uint8_t*,uint64_t){return known;}
 static uint64_t awdlUptimeUS(){return clockUS;}
-static int awdlCoexBaRemovePeer(SC*sc,ItlAWDL::PeerSlot&){
- ++removeCalls;awdlCoexBaPeerAdded=false;awdlCoexBaRequestsPending.clear();
+static int awdlCoexBaRemovePeer(SC*sc,ItlAWDL::PeerSlot&p){
+ ++removeCalls;removedSlot=int(&p-awdlPeers);p.added=false;p.requests.clear();
  if(removeBehavior==1)return 5;
  if(removeBehavior==2)++sc->gen;
  if(removeBehavior==3)++awdlCoexToken;
- if(removeBehavior==4)awdlCoexBaPeerAdded=true;
- if(removeBehavior==5)++awdlCoexBaPeerEpoch;
+ if(removeBehavior==4)p.added=true;
+ if(removeBehavior==5)++p.epoch;
  if(removeBehavior==6)clockUS+=3000000;
  if(removeBehavior==7)known=false;
  if(removeBehavior==8)clockUS=1;
@@ -51,6 +54,7 @@ static void task(){SC*sc=&hardware;const int gen=sc->gen;const uint32_t tok=awdl
 }
 static ItlAWDL::AddbaRequest request(){ItlAWDL::AddbaRequest r{};r.immediate=true;r.peer[0]=2;r.peer[5]=3;return r;}
 static void reset(){
+ for(auto&q:awdlPeers)q=ItlAWDL::PeerSlot{};for(auto&f:awdlPeerHold){int x;while(f.pop(x)){}}awdlPeerSlotsUsable=1;removedSlot=-1;awdlCoexPeerHandoffLastSlot=99;
  hardware=SC{};enabled=known=awdlCoexBaPeerAdded=true;awdlCoexToken=8;awdlCoexBaPeerEpoch=9;
  awdlCoexPeerHandoff={};awdlCoexBaRequestsPending.clear();clockUS=10000000;awdlCoexBaPeerLastUS=6000000;
  softwareQueued=awdlCoexBaAnswerLength=0;awdlCoexResumePending=awdlCoexBaQueueAllocPending=false;
@@ -92,6 +96,34 @@ int main(){unsigned cases=0;
  assert(awdlCoexPeerHandoff.note(r,clockUS+2000001,7,8,9));
  r.tid=8;assert(!awdlCoexPeerHandoff.note(r,clockUS+2000002,7,8,9));
  r.tid=0;r.immediate=false;assert(!awdlCoexPeerHandoff.note(r,clockUS+2000002,7,8,9));
+
+ // Several slots (-itlawdlmultipeer), all taken: the slot whose peer has been quiet the longest gives way.
+ auto multi=[&](std::initializer_list<uint64_t> quiet){reset();awdlPeerSlotsUsable=unsigned(quiet.size());unsigned i=0;
+  for(uint64_t q:quiet){auto&p=awdlPeers[i];p.added=true;p.epoch=9+i;p.txQueue=-1;p.delbaWaitTid=-1;p.lastUS=clockUS-q;p.addr[5]=uint8_t(0x40+i);++i;}
+  awdlCoexPeerHandoff={};assert(awdlCoexPeerHandoff.note(request(),clockUS,7,8,awdlPeerTableEpoch()));};
+ auto expectRetired=[&](int slot){task();assert(removeCalls==1&&removedSlot==slot&&awdlCoexPeerHandoffRetired==1);
+  assert(awdlCoexPeerHandoffLastSlot==uint32_t(slot)&&!awdlPeers[slot].added);
+  ItlAWDL::AddbaRequest r{};assert(awdlPeers[slot].requests.take(0,r)&&!memcmp(r.peer,request().peer,6));
+  for(unsigned j=0;j<awdlPeerSlotsUsable;++j)if(int(j)!=slot)assert(awdlPeers[j].added&&awdlPeers[j].requests.empty());++cases;};
+ multi({5000000,9000000,4000000});expectRetired(1);
+ multi({9000000,5000000,4000000});expectRetired(0);
+ multi({4000000,5000000,9000000});expectRetired(2);
+ multi({6000000,6000000,6000000});expectRetired(0);              // tie: the lower slot
+ multi({5000000,9000000,4000000});{int x=1;assert(awdlPeerHold[1].push(x));}expectRetired(0);   // held frames
+ multi({5000000,9000000,4000000});hardware.txq[2].queued=1;awdlPeers[1].txQueue=2;expectRetired(0); // its ring
+ multi({5000000,9000000,4000000});awdlPeers[1].answerLength=33;expectRetired(0);              // control work
+ multi({5000000,9000000,1000000});awdlPeers[1].resumePending=true;expectRetired(0);
+ // None may retire: nothing removed, the request stays for its lifetime.
+ multi({1000000,2000000,2999999});task();assert(!removeCalls&&awdlCoexPeerHandoff.valid);++cases;
+ multi({5000000,9000000,4000000});softwareQueued=1;task();assert(!removeCalls&&awdlCoexPeerHandoff.valid);++cases;
+ // A free slot, or a station added since the request was heard: stale, dropped, nothing removed.
+ multi({5000000,9000000,4000000});awdlPeers[2].added=false;task();assert(!removeCalls&&!awdlCoexPeerHandoff.valid);++cases;
+ multi({5000000,9000000,4000000});++awdlPeers[2].epoch;task();assert(!removeCalls&&!awdlCoexPeerHandoff.valid);++cases;
+ // The helper alone: bounds and empty input.
+ {ItlAWDL::PeerHandoff h{};assert(ItlAWDL::idlestHandoffSlot(h,nullptr,3,clockUS)==-1);
+  ItlAWDL::HandoffSlotView v[2]{};assert(ItlAWDL::idlestHandoffSlot(h,v,2,clockUS)==-1);
+  v[1].added=true;v[1].lastUS=1;assert(ItlAWDL::idlestHandoffSlot(h,v,2,clockUS)==1);
+  assert(ItlAWDL::idlestHandoffSlot(h,v,1,clockUS)==-1);++cases;}
  printf("PASS %u production helper/task cases plus challenger coalescing and input bounds\n",cases);
 }
 '''

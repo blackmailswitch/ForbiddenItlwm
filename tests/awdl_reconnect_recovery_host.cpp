@@ -1,6 +1,7 @@
 // Host-only dependencies for extracted, unmodified driver methods.
 #include <cassert>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -14,6 +15,8 @@
 #include <algorithm>
 #include <libkern/OSByteOrder.h>
 #include "AWDLPeerHandoff.hpp"
+#include "AWDLCacheStations.hpp"
+#include "ItlNativeScan.hpp"
 // PEER_SLOT
 static void awdlPeerHoldFree(unsigned) {}   // held further-slot frames (none in these tests)
 #define htole32 OSSwapHostToLittleInt32
@@ -40,7 +43,12 @@ enum { IWX_FLAG_SHUTDOWN = 1, IWX_FLAG_SCANNING = 2, IWX_FW_CTXT_ACTION_ADD = 1,
 #define XYLog(...) ((void)0)
 #define DEVNAME(sc) "host"
 #define nitems(a) (sizeof(a) / sizeof((a)[0]))
-#define container_of(p, type, member) (reinterpret_cast<type *>(p))
+// As in the driver: step back from the member to its object. ItlIwx has members before com, so a plain
+// cast would point at the wrong address (PR #150).
+#define container_of(p, type, member) \
+    (_Pragma("clang diagnostic push") _Pragma("clang diagnostic ignored \"-Winvalid-offsetof\"") \
+     reinterpret_cast<type *>(reinterpret_cast<char *>(p) - offsetof(type, member)) \
+     _Pragma("clang diagnostic pop"))
 using IOReturn = int;
 using OSObject = void;
 using AbsoluteTime = uint64_t;
@@ -92,14 +100,17 @@ static int awdlCoexGeneration = 7, awdlCoexAddingGen = -1, awdlCoexRemovingGen =
     awdlCoexPhyResult, awdlCoexMultiBindResult, awdlCoexMacResult, awdlCoexBindStatus,
     awdlCoexBindResult, awdlCoexLowLatencyResult, awdlCoexTeardownErrors,
     awdlCoexAdds, awdlCoexRemoves, awdlCoexChannel, awdlFixedChannel,
-    awdlCoexOrphanQueue = -1;
+    awdlCoexOrphanQueue = -1, awdlCoexOrphanGen = -1;
 static uint32_t awdlCoexToken, awdlCoexAddingNext, awdlCoexAddingOwner;
 static uint32_t awdlCoexAddsAfterRemove, awdlCoexAddsAfterRestart;
 static bool awdlCoexLostToRestart;
 static uint64_t awdlCoexLastMoveUS;
 static ieee80211_channel *awdlCoexOwnChan;
+static bool awdlSchedSecondSwitching, awdlSchedSecondDraining;
+static ieee80211_channel *awdlSchedSecondTuned;   // -itlschedsecond: reset by the listener add and removal
 static const char *awdlCoexMultiState;
 static ItlAWDL::PeerHandoff awdlCoexPeerHandoff;
+static ItlAWDL::CacheStations awdlCacheStations;
 static ItlAWDL::BaFilterState awdlCoexBaFilter;
 static uint8_t awdlCoexAddr[6], awdlCoexAddrInFirmware[6];
 static std::vector<std::string> events;
@@ -153,6 +164,12 @@ struct Gate {
 };
 class ItlIwx {
 public:
+    ItlNativeScan::State nativeScan = {};
+    bool nativeDeferredState = false;
+    enum ieee80211_state nativeNextState = IEEE80211_S_INIT;
+    int nativeNextArg = 0;
+    int pollNativeScan(bool) { nativeScan.cancel(1); return 0; }
+
     iwx_softc com; Loop loop; Gate gate;
     Loop *getMainWorkLoop() { return &loop; }
     Gate *getMainCommandGate() { return &gate; }
@@ -166,6 +183,7 @@ public:
     uint8_t iwx_lookup_cmd_ver(iwx_softc *, int, int) { return 1; }
     int awdlSchedHandleMac(iwx_softc *, uint32_t) { return 0; }   // unreachable here
     void awdlSchedCh6Remove(iwx_softc *) {}   // channel 6's handle, never added here
+    int awdlSchedSpCancel(iwx_softc *) { return 0; }   // the follower never runs here
     int awdlCoexMacSend(iwx_softc *, int action) {
         events.push_back(action == IWX_FW_CTXT_ACTION_ADD ? "mac-add" : "mac-remove");
         if (action == IWX_FW_CTXT_ACTION_ADD &&

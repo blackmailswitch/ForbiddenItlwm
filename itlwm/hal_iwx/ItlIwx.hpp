@@ -155,11 +155,25 @@ public:
     IOReturn enable(IONetworkInterface *netif) override;
     IOReturn disable(IONetworkInterface *netif) override;
     virtual struct ieee80211com *get80211Controller() override;
+    void leaveNetwork() override;
+#ifndef AIRPORT_WCL
+    IOReturn startNativeScan(const ItlNativeScan::Request &) override;
+    IOReturn pollNativeScan(bool cancel) override;
+    int submitNativeScan();
+    int iwx_umac_scan_owned(struct iwx_softc *, int bgscan, bool owned);
+    ItlNativeScan::State nativeScan;
+    bool nativeNormalScanInFlight;
+    bool nativeScanSubmitting;
+    bool nativeDeferredState;
+    enum ieee80211_state nativeNextState;
+    int nativeNextArg;
+#endif
 #ifdef AIRPORT_WCL
     IOReturn setScanHomeAwayTime(uint32_t milliseconds) override {
         com.sc_ic.ic_wcl_scan_away_time_ms = milliseconds;
         return kIOReturnSuccess;
     }
+    IOReturn applyMacAddress() override;
 #endif
     
     static bool intrFilter(OSObject *object, IOFilterInterruptEventSource *src);
@@ -471,7 +485,9 @@ public:
     void   awdlCoexRetarget(struct iwx_softc *);
     void   awdlSchedSpTick(struct iwx_softc *);
     int    awdlSchedSpSend(struct iwx_softc *, uint32_t durationTU);
+    int    awdlSchedSpCancel(struct iwx_softc *);
     void   awdlSchedFollowPlan(struct iwx_softc *, uint64_t nowUS);
+    bool   awdlSchedSecondRetune(struct iwx_softc *, unsigned channel);
     int    awdlSchedHandleMac(struct iwx_softc *, uint32_t action);
     bool   awdlSchedHandleEnsure(struct iwx_softc *);
     bool   awdlSchedCh6Ensure(struct iwx_softc *);
@@ -479,19 +495,23 @@ public:
     static void    awdlSchedFollowTimeout(void *);
     static void    awdlSchedFollowTask(void *);
     void   awdlCoexDataPump(struct iwx_softc *, unsigned budget = ~0U);
+    void   awdlAirtimeSample(struct iwx_softc *);
     void   awdlCoexBaHandle(struct iwx_softc *);
     int    awdlCoexBaRemovePeer(struct iwx_softc *, ItlAWDL::PeerSlot &);
     int    awdlCoexBaRemoveAllPeers(struct iwx_softc *);
     int    awdlCoexBaAddPeer(struct iwx_softc *, ItlAWDL::PeerSlot &, const uint8_t *);
     bool   awdlCoexBaRxPeer(struct iwx_softc *, ItlAWDL::PeerSlot &, int, uint32_t, uint64_t);
     bool   awdlCoexBaTxPeer(struct iwx_softc *, ItlAWDL::PeerSlot &, int, uint32_t, uint64_t);
+    bool   awdlBaAskPass(struct iwx_softc *, ItlAWDL::PeerSlot &, unsigned slot, uint64_t now);
     bool   awdlCoexPeerSendAgg(struct iwx_softc *, ItlAWDL::PeerSlot &, mbuf_t);
+    int    awdlCoexAmsduTry(struct iwx_softc *, ItlAWDL::PeerSlot &, mbuf_t);
     bool   awdlCoexPeerSendSingle(struct iwx_softc *, mbuf_t);
     void   awdlCoexPeerHoldDrain(struct iwx_softc *, unsigned &);
     void   awdlCoexStationTest(struct iwx_softc *);
     void   awdlCoexBaPauseStep(struct iwx_softc *);
     void   awdlCoexPeerPauseStep(struct iwx_softc *, ItlAWDL::PeerSlot &);
-    bool   awdlCoexSendMgmt(struct iwx_softc *, const uint8_t *, size_t, uint8_t kind);
+    bool   awdlCoexSendMgmt(struct iwx_softc *, const uint8_t *, size_t, uint8_t kind, bool visit = false);
+    void   awdlSchedSecondMgmtStep(struct iwx_softc *);
     int    iwx_auth(struct iwx_softc *);
     int    iwx_deauth(struct iwx_softc *);
     int    iwx_run(struct iwx_softc *);
@@ -519,11 +539,13 @@ public:
     bool    awdlBaTxQueueFull(struct iwx_softc *);
     void    awdlCountryScan(struct iwx_softc *);
     static void    mccProbeTimeout(void *);
+    static void    rfkillPollTimeout(void *);
     int    iwx_send_temp_report_ths_cmd(struct iwx_softc *);
     int    iwx_init_hw(struct iwx_softc *);
     int    iwx_init(struct _ifnet *);
     static void    iwx_start(struct _ifnet *);
     void    iwx_stop(struct _ifnet *);
+    void    iwx_leave_bss(struct iwx_softc *);
     static void    iwx_watchdog(struct _ifnet *);
     static int    iwx_ioctl(struct _ifnet *, u_long, caddr_t);
     const char *iwx_desc_lookup(uint32_t);

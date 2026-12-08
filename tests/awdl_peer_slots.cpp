@@ -122,5 +122,75 @@ int main() {
         }
         cases += 4;
     }
+    // A slot whose station is being added (ADD_STA waiting) belongs to its peer: another peer's request goes
+    // elsewhere, the same peer's comes back to it, and a DELBA finds it (ownedSlotFor), data doesn't (addedSlotFor).
+    {
+        PeerSlot slots[kMaxPeerSlots];
+        slots[0].addr[0] = 2;
+        slots[0].addr[5] = 10;
+        slots[0].adding = true;
+        assert(slotForRequest(slots, 3, request(10).peer, 1) == &slots[0]);
+        assert(slotForRequest(slots, 3, request(11).peer, 1) == &slots[1]);
+        assert(!slotForRequest(slots, 1, request(11).peer, 1));                // one slot: it isn't free
+        assert(slotForRequest(slots, 1, request(10).peer, 1) == &slots[0]);
+        assert(ownedSlotFor(slots, 3, request(10).peer) == &slots[0]);
+        assert(!addedSlotFor(slots, 3, request(10).peer));
+        assert(!ownedSlotFor(slots, 3, request(11).peer));
+        slots[0].adding = false;
+        assert(!ownedSlotFor(slots, 3, request(10).peer));                    // failed add: nothing owns it
+        slots[0].added = true;
+        assert(ownedSlotFor(slots, 3, request(10).peer) == &slots[0]);
+        cases += 9;
+    }
+    // The ADDBA answer: accepted (status 0) or declined (37) when the firmware has no room for the session.
+    {
+        uint8_t own[6] = {2, 9, 9, 9, 9, 9}, out[kAddbaResponseLength];
+        const AddbaRequest r = request(10, 3);
+        assert(buildAddbaResponse(out, sizeof(out), r, own, 5) == kAddbaResponseLength && !out[27] && !out[28]);
+        assert(buildAddbaResponse(out, sizeof(out), r, own, 5, kAddbaDeclined) == kAddbaResponseLength);
+        assert(out[27] == 37 && out[28] == 0 && out[24] == 3 && out[25] == 1 && ((out[29] >> 2) & 0xf) == 3);
+        cases += 3;
+        // A-MSDU (-itlawdlamsdurx): allowed only when the peer asked and the flag is on, never in a refusal.
+        AddbaRequest asked = r;
+        asked.amsdu = true;
+        assert(buildAddbaResponse(out, sizeof(out), asked, own, 5) && !(out[29] & 1));           // flag off
+        assert(buildAddbaResponse(out, sizeof(out), asked, own, 5, 0, true) && (out[29] & 1));   // asked + on
+        assert(((out[29] | out[30] << 8) >> 6) == r.window && (out[29] & 2));                    // window, immediate kept
+        assert(buildAddbaResponse(out, sizeof(out), r, own, 5, 0, true) && !(out[29] & 1));      // not asked
+        assert(buildAddbaResponse(out, sizeof(out), asked, own, 5, kAddbaDeclined, true) && !(out[29] & 1));
+        cases += 5;
+    }
+    // The request's A-MSDU bit (parameter bit 0) is read.
+    {
+        const uint8_t own[6] = {2, 9, 9, 9, 9, 9};
+        uint8_t f[33] = {0xd0};
+        memcpy(f + 4, own, 6);
+        f[10] = 2; f[15] = 10;
+        f[24] = 3; f[25] = 0; f[26] = 7;
+        const uint16_t params = uint16_t(1U | 2U | 0U << 2 | 64U << 6);
+        f[27] = uint8_t(params); f[28] = uint8_t(params >> 8);
+        AddbaRequest got{};
+        assert(parseAddbaRequest(f, sizeof(f), own, &got) && got.amsdu && got.immediate && got.window == 64);
+        f[27] &= ~1;
+        assert(parseAddbaRequest(f, sizeof(f), own, &got) && !got.amsdu);
+        cases += 2;
+    }
+    // Test only (itlsimslotskip=N): the first N slots are never handed out; one slot always stays usable.
+    {
+        assert(firstSkippedSlots(0, 11) == 0 && firstSkippedSlots(1, 11) == 1 && firstSkippedSlots(3, 11) == 3);
+        assert(firstSkippedSlots(20, 11) == 10 && firstSkippedSlots(1, 1) == 0);
+        PeerSlot slots[kMaxPeerSlots];
+        for (unsigned i = 0; i < kMaxPeerSlots; ++i)
+            slots[i].station = stationForSlot(i);
+        const AddbaRequest a = request(20), b = request(21);
+        PeerSlot *sa = slotForRequest(slots, 3, a.peer, 1, firstSkippedSlots(1, 3));
+        assert(sa == &slots[1] && sa->requests.note(a));
+        assert(slotForRequest(slots, 3, a.peer, 1, 1) == &slots[1]);           // keeps its slot
+        PeerSlot *sb = slotForRequest(slots, 3, b.peer, 1, 1);
+        assert(sb == &slots[2] && sb->requests.note(b));
+        assert(!slotForRequest(slots, 3, request(22).peer, 1, 1));             // slot 0 is never used
+        assert(slotForRequest(slots, 1, request(22).peer, 1, 1) == &slots[0]); // one slot: as without the flag
+        cases += 3;
+    }
     printf("AWDL peer slots: %u cases passed (host only)\n", cases);
 }
