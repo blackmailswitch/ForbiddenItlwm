@@ -1058,7 +1058,7 @@ getSUPPORTED_CHANNELS(struct apple80211_sup_channel_data *ad)
     struct ieee80211com *ic = fHalService->get80211Controller();
     // Never past the reply's array (audit P-V03).
     for (int i = 0; i < IEEE80211_CHAN_MAX && ad->num_channels < APPLE80211_MAX_CHANNELS; i++) {
-        if (ic->ic_channels[i].ic_freq != 0) {
+        if (ic->ic_channels[i].ic_freq != 0 && !IEEE80211_IS_CHAN_6GHZ(&ic->ic_channels[i])) {
             ad->supported_channels[ad->num_channels].channel = ieee80211_chan2ieee(ic, &ic->ic_channels[i]);
             ad->supported_channels[ad->num_channels].flags = ieeeChanFlag2appleScanFlagVentura(ic->ic_channels[i].ic_flags);
             ad->num_channels++;
@@ -1353,10 +1353,18 @@ getSCAN_RESULT(struct apple80211_scan_result *sr)
     if (!ic)
         return kIOReturnNotReady;
     const bool newList = !fScanCursor.started && !fScanCursor.wrapping;
-    struct ieee80211_node *node = ItlScan::nextResult<struct ieee80211_node>(fScanCursor,
-        [ic]() { return RB_MIN(ieee80211_tree, &ic->ic_tree); },
-        [](struct ieee80211_node *n) { return RB_NEXT(ieee80211_tree, unused, n); },   // RB_NEXT needs no tree
-        [](struct ieee80211_node *n) -> const uint8_t * { return n->ni_macaddr; });
+    struct ieee80211_node *node;
+    for (;;) {
+        node = ItlScan::nextResult<struct ieee80211_node>(fScanCursor,
+            [ic]() { return RB_MIN(ieee80211_tree, &ic->ic_tree); },
+            [](struct ieee80211_node *n) { return RB_NEXT(ieee80211_tree, unused, n); },   // RB_NEXT needs no tree
+            [](struct ieee80211_node *n) -> const uint8_t * { return n->ni_macaddr; });
+        /* 6 GHz BSSs are not reported to macOS yet: step past them. */
+        if (node == NULL || node->ni_chan == NULL || node->ni_chan == IEEE80211_CHAN_ANYC ||
+            !IEEE80211_IS_CHAN_6GHZ(node->ni_chan))
+            break;
+        ItlScan::noteReturned(fScanCursor, node->ni_macaddr, RB_NEXT(ieee80211_tree, &ic->ic_tree, node) == NULL);
+    }
     if (node == NULL) {
         ++staScanLists;
         if (newList) {

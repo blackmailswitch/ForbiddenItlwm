@@ -1123,6 +1123,16 @@ static void awdlStopTimers();
 #include <net/ethernet.h>
 
 #include <sys/_task.h>
+#include <pexpert/pexpert.h>
+
+/*
+ * Bisect switches for the 6 GHz work, boot-arg itlwm_6g=<mask> (default 0 = off):
+ *   2  apply the firmware-requested MCC from the CHUB notification
+ *   4  scan 6 GHz PSC channels
+ */
+static uint32_t iwx_6g_mask = 0;
+#define IWX_6G_MCC_TASK 2
+#define IWX_6G_SCAN 4
 #include <sys/pcireg.h>
 #include <net80211/ieee80211_priv.h>
 #include <pexpert/pexpert.h>
@@ -1451,6 +1461,14 @@ static const uint8_t iwx_nvm_channels_uhb[] = {
    133, 137, 141, 145, 149, 153, 157, 161, 165, 169, 173, 177, 181, 185,
    189, 193, 197, 201, 205, 209, 213, 217, 221, 225, 229, 233
 #endif
+};
+
+/* 6-7 GHz channel numbers in the order of the firmware's NVM channel profile */
+static const uint8_t iwx_nvm_channels_6ghz[] = {
+   1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61, 65, 69,
+   73, 77, 81, 85, 89, 93, 97, 101, 105, 109, 113, 117, 121, 125, 129,
+   133, 137, 141, 145, 149, 153, 157, 161, 165, 169, 173, 177, 181, 185,
+   189, 193, 197, 201, 205, 209, 213, 217, 221, 225, 229, 233
 };
 
 #define IWX_NUM_2GHZ_CHANNELS    14
@@ -5182,6 +5200,74 @@ uint32_t *channel_profile_v4, int nchan_profile)
               channel->ic_flags,
               (!IEEE80211_IS_CHAN_2GHZ(channel)) ? "5.2" : "2.4"));
     }
+
+    /*
+     * PROBE ONLY (6 GHz bring-up step 1): report what the firmware's
+     * regulatory profile (LAR) allows on 6-7 GHz. Nothing is enabled yet,
+     * because net80211 indexes ic_channels[] by channel number and 6 GHz
+     * channel numbers collide with 2.4/5 GHz ones.
+     */
+    if (sc->sc_uhb_supported && channel_profile_v4 &&
+        nchan_profile >= (int)(nitems(iwx_nvm_channels_uhb) +
+        nitems(iwx_nvm_channels_6ghz))) {
+        const uint32_t *prof = channel_profile_v4 + nitems(iwx_nvm_channels_uhb);
+        char list[256];
+        size_t o = 0, i;
+        int nvalid = 0, nactive = 0, nindoor = 0, n80 = 0, n160 = 0;
+
+        sc->sc_n_6ghz_psc = 0;
+
+        XYLog("6GHz probe: sku_cap_band_52GHz=%d lar_enabled=%d\n",
+            data->sku_cap_band_52GHz_enable, data->lar_enabled);
+        for (i = 0; i < nitems(iwx_nvm_channels_6ghz); i++) {
+            uint32_t f = le32_to_cpup(prof + i);
+            int idx6 = IEEE80211_6GHZ_IDX(iwx_nvm_channels_6ghz[i]);
+            struct ieee80211_channel *c6 = &ic->ic_channels[idx6];
+
+            /* make the channel known to net80211 (flags/freq/avail/active) */
+            if (!(f & IWX_NVM_CHANNEL_VALID)) {
+                c6->ic_freq = 0;
+                c6->ic_flags = 0;
+                clrbit(ic->ic_chan_avail, idx6);
+                clrbit(ic->ic_chan_active, idx6);
+                continue;
+            }
+            c6->ic_flags = IEEE80211_CHAN_6GHZ | IEEE80211_CHAN_OFDM;
+            if (!(f & IWX_NVM_CHANNEL_ACTIVE))
+                c6->ic_flags |= IEEE80211_CHAN_PASSIVE;
+            c6->ic_freq = ieee80211_ieee2mhz(iwx_nvm_channels_6ghz[i],
+                IEEE80211_CHAN_6GHZ);
+            setbit(ic->ic_chan_avail, idx6);
+            setbit(ic->ic_chan_active, idx6);
+            nvalid++;
+            if ((iwx_nvm_channels_6ghz[i] % 16) == 5 &&
+                sc->sc_n_6ghz_psc < (int)nitems(sc->sc_6ghz_psc))
+                sc->sc_6ghz_psc[sc->sc_n_6ghz_psc++] = iwx_nvm_channels_6ghz[i];
+            if (f & IWX_NVM_CHANNEL_ACTIVE) nactive++;
+            if (f & IWX_NVM_CHANNEL_INDOOR_ONLY) nindoor++;
+            if (f & IWX_NVM_CHANNEL_80MHZ) n80++;
+            if (f & IWX_NVM_CHANNEL_160MHZ) n160++;
+            if (o + 24 < sizeof(list))
+                o += snprintf(list + o, sizeof(list) - o, "%d%s%s ",
+                    iwx_nvm_channels_6ghz[i],
+                    (f & IWX_NVM_CHANNEL_ACTIVE) ? "" : "p",
+                    (f & IWX_NVM_CHANNEL_INDOOR_ONLY) ? "i" : "");
+        }
+        snprintf(sc->sc_6ghz_probe_summary, sizeof(sc->sc_6ghz_probe_summary),
+            "%d/%zu channels valid (active %d, indoor-only %d, 80MHz %d, 160MHz %d) lar=%d",
+            nvalid, nitems(iwx_nvm_channels_6ghz), nactive, nindoor, n80, n160,
+            data->lar_enabled);
+        snprintf(sc->sc_6ghz_probe_list, sizeof(sc->sc_6ghz_probe_list), "%s",
+            nvalid ? list : "(none)");
+    } else {
+        snprintf(sc->sc_6ghz_probe_summary, sizeof(sc->sc_6ghz_probe_summary),
+            "not available (uhb=%d v4=%d nprofile=%d)",
+            sc->sc_uhb_supported, channel_profile_v4 != NULL, nchan_profile);
+        sc->sc_6ghz_probe_list[0] = '\0';
+    }
+    XYLog("6GHz probe: %s\n", sc->sc_6ghz_probe_summary);
+    XYLog("6GHz probe: valid channels (p=passive only, i=indoor only): %s\n",
+        sc->sc_6ghz_probe_list);
     // Which of the listener's candidate channels allow IR-concurrent use (diagnostic, set on every map).
     char irc[32];
     snprintf(irc, sizeof(irc), "6=%d 44=%d 149=%d", isset(awdlCoexIrConcurrent, 6) ? 1 : 0,
@@ -13445,6 +13531,57 @@ drop:
     return 1;
 }
 
+/*
+ * 6 GHz: parse a beacon / probe response received on 6 GHz. Returns the
+ * primary channel from the HE Operation element (6 GHz operation info), or
+ * -1. The first 64 per interface init are logged.
+ */
+static int
+iwx_sniff_6ghz(struct iwx_softc *sc, mbuf_t m, int chan, int rssi)
+{
+    struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+    size_t len = mbuf_len(m);
+    const uint8_t *p, *end, *ssid = NULL;
+    uint8_t st, ssid_len = 0;
+    int primary = -1;
+
+    if (len < sizeof(*wh) + 12)
+        return -1;
+    if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) != IEEE80211_FC0_TYPE_MGT)
+        return -1;
+    st = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
+    if (st != IEEE80211_FC0_SUBTYPE_BEACON &&
+        st != IEEE80211_FC0_SUBTYPE_PROBE_RESP)
+        return -1;
+    p = (const uint8_t *)wh + sizeof(*wh) + 12;
+    end = (const uint8_t *)wh + len;
+    while (p + 2 <= end && p + 2 + p[1] <= end) {
+        if (p[0] == 0) {
+            ssid = p + 2;
+            ssid_len = p[1];
+        } else if (p[0] == 255 && p[1] >= 7 && p[2] == 36) {
+            /* HE Operation: params(3) bss-color(1) mcs(2), then optional fields */
+            uint32_t params = p[3] | (p[4] << 8) | (p[5] << 16);
+            const uint8_t *q = p + 3 + 6;
+            if (params & (1 << 14)) q += 3;     /* VHT operation info */
+            if (params & (1 << 15)) q += 1;     /* co-hosted BSS */
+            if ((params & (1 << 17)) && q + 5 <= p + 2 + p[1])
+                primary = q[0];                 /* 6 GHz operation info */
+        }
+        p += 2 + p[1];
+    }
+    if (sc->sc_6ghz_rx_logged < 64) {
+        sc->sc_6ghz_rx_logged++;
+        XYLog("6GHz rx: %s ch(rx)=%d primary(he-op)=%d rssi=%d bssid=%02x:%02x:%02x:%02x:%02x:%02x ssid='%.*s'\n",
+              st == IEEE80211_FC0_SUBTYPE_BEACON ? "beacon" : "probe-resp",
+              chan, primary, rssi,
+              wh->i_addr3[0], wh->i_addr3[1], wh->i_addr3[2],
+              wh->i_addr3[3], wh->i_addr3[4], wh->i_addr3[5],
+              ssid ? ssid_len : 0, ssid ? (const char *)ssid : "");
+    }
+    return primary;
+}
+
 void ItlIwx::
 iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
                size_t maxlen, struct mbuf_list *ml)
@@ -13669,6 +13806,27 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
         rxi.rxi_tstamp = (uint32_t)le64toh(desc->v1.tsf_on_air_rise);
     }
     rxi.rxi_chan = chanidx;
+    
+    /*
+     * 6 GHz: ic_channels[] holds these channels at their own indexes
+     * (IEEE80211_6GHZ_IDX). A beacon is attributed to the primary channel
+     * of its BSS (the radio may report the scanned channel instead).
+     */
+    if (sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210 &&
+        isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_BAND_IN_RX_DATA) &&
+        ((desc->mac_phy_idx & IWX_RX_MPDU_BAND_MASK) >> IWX_RX_MPDU_BAND_POS) ==
+        IWX_PHY_BAND_6) {
+        int primary = iwx_sniff_6ghz(sc, m, chanidx, rssi);
+        int hw = IEEE80211_6GHZ_VALID_CHAN(primary) ? primary : (int)chanidx;
+        int idx6 = IEEE80211_6GHZ_VALID_CHAN(hw) ? IEEE80211_6GHZ_IDX(hw) : 0;
+
+        if (idx6 == 0 || ic->ic_channels[idx6].ic_flags == 0) {
+            mbuf_freem(m);
+            return;
+        }
+        chanidx = idx6;
+        rxi.rxi_chan = chanidx;
+    }
     
     if (iwx_rx_reorder(sc, m, chanidx, desc,
                        (phy_info & IWX_RX_MPDU_PHY_SHORT_PREAMBLE),
@@ -16700,9 +16858,25 @@ iwx_umac_scan_fill_channels(struct iwx_softc *sc,
          nchan < sc->sc_capa_n_scan_channels;
          c++) {
         uint8_t channel_num;
+        const bool is6g = IEEE80211_IS_CHAN_6GHZ(c);
         
         if (c->ic_flags == 0)
             continue;
+        if (is6g) {
+            /* 6 GHz: passive scan of the PSC channels, on full scans only. */
+            uint8_t hw = IEEE80211_6GHZ_HWCHAN(ieee80211_chan2ieee(ic, c));
+            if (!(iwx_6g_mask & IWX_6G_SCAN) || bgscan || (hw % 16) != 5 ||
+                !isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_SCAN_EXT_CHAN_VER))
+                continue;
+#ifdef AIRPORT_WCL
+            if (ic->ic_wcl_scan_requested && ic->ic_wcl_scan_restricted)
+                continue;
+#else
+            if (nativeScan.pending)
+                continue;
+#endif
+            channel_num = hw;
+        } else {
 #ifdef AIRPORT_WCL
         if (!AirportWCL::scanChannelSelected(ic->ic_wcl_scan_channels,
                 ic->ic_wcl_scan_requested && ic->ic_wcl_scan_restricted,
@@ -16713,13 +16887,15 @@ iwx_umac_scan_fill_channels(struct iwx_softc *sc,
                 ieee80211_chan2ieee(ic, c)))
             continue;
 #endif
-        
         channel_num = ieee80211_mhz2ieee(c->ic_freq, 0);
+        }
         if (isset(sc->sc_ucode_api,
                   IWX_UCODE_TLV_API_SCAN_EXT_CHAN_VER)) {
             chan->v2.channel_num = channel_num;
             if (IEEE80211_IS_CHAN_2GHZ(c))
                 chan->v2.band = IWX_PHY_BAND_24;
+            else if (is6g)
+                chan->v2.band = IWX_PHY_BAND_6;
             else
                 chan->v2.band = IWX_PHY_BAND_5;
             chan->v2.iter_count = 1;
@@ -16731,13 +16907,13 @@ iwx_umac_scan_fill_channels(struct iwx_softc *sc,
         }
         
 #ifdef AIRPORT_WCL
-        if (AirportWCL::umacScanSelectsSsid(n_ssids != 0))
+        if (!is6g && AirportWCL::umacScanSelectsSsid(n_ssids != 0))
 #else
-        if (n_ssids != 0 && !bgscan)
+        if (!is6g && n_ssids != 0 && !bgscan)
 #endif
             chan->flags = htole32(1 << 0); /* select SSID 0 */
 #ifndef AIRPORT_WCL
-        if (nativeScan.pending)
+        if (!is6g && nativeScan.pending)
             chan->flags = htole32(ItlNativeScan::ssidMask(nativeScan.request));
 #endif
         chan++;
@@ -17777,6 +17953,7 @@ iwx_umac_scan_v14(struct iwx_softc *sc, int bgscan)
     return err;
 }
 
+
 void ItlIwx::
 iwx_mcc_update(struct iwx_softc *sc, struct iwx_mcc_chub_notif *notif)
 {
@@ -17860,7 +18037,42 @@ iwx_mcc_update(struct iwx_softc *sc, struct iwx_mcc_chub_notif *notif)
                "(0x%x)\n", DEVNAME(sc), sc->sc_fw_mcc, le16toh(notif->mcc)));
     }
 
-   /* TODO: Schedule a task to send MCC_UPDATE_CMD? */
+    XYLog("MCC notification: firmware regulatory domain now '%s' (0x%x) source_id=%d\n",
+          sc->sc_fw_mcc, le16toh(notif->mcc), notif->source_id);
+    /* Like Linux: send the MCC the firmware asked for, with its source id. */
+    sc->sc_chub_alpha2[0] = (le16toh(notif->mcc) >> 8) & 0xff;
+    sc->sc_chub_alpha2[1] = le16toh(notif->mcc) & 0xff;
+    sc->sc_chub_alpha2[2] = '\0';
+    sc->sc_chub_source = notif->source_id;
+    if (!(iwx_6g_mask & IWX_6G_MCC_TASK))
+        return;
+    ItlIwx *that = container_of(sc, ItlIwx, com);
+    that->iwx_add_task(sc, systq, &sc->mcc_task);
+}
+
+void ItlIwx::
+iwx_mcc_task(void *arg)
+{
+    struct iwx_softc *sc = (struct iwx_softc *)arg;
+    ItlIwx *that = container_of(sc, ItlIwx, com);
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                iwx_mcc_task(arg0);
+                return kIOReturnSuccess;
+            }, arg);
+        return;
+    }
+    if (sc->sc_flags & IWX_FLAG_SHUTDOWN)
+        return;
+    XYLog("MCC task: applying %s from the firmware (source_id=%d)\n",
+          sc->sc_chub_alpha2, sc->sc_chub_source);
+    ItlAWDL::MccSample sample{};
+    int err = that->iwx_mcc_request(sc, uint16_t(sc->sc_chub_alpha2[0] << 8 | sc->sc_chub_alpha2[1]),
+                                    sc->sc_chub_source, &sample, true);
+    XYLog("MCC task result: err=%d status=%u mcc=0x%04x source=%u\n", err, sample.status, sample.mcc, sample.source);
+    if (err)
+        XYLog("%s: MCC task failed (error %d)\n", DEVNAME(sc), err);
 }
 
 uint8_t ItlIwx::
@@ -23677,6 +23889,11 @@ iwx_send_update_mcc_cmd(struct iwx_softc *sc, const char *alpha2)
 
     DPRINTF(("MCC status=0x%x mcc=0x%x cap=0x%x time=0x%x geo_info=0x%x source_id=0x%d n_channels=%u\n",
              resp->status, resp->mcc, resp->cap, resp->time, resp->geo_info, resp->source_id, resp->n_channels));
+    XYLog("MCC resp (req %c%c): status=0x%x mcc=0x%x(%c%c) cap=0x%x geo_info=0x%x source=%d n_channels=%u\n",
+          alpha2[0], alpha2[1], le32toh(resp->status), le16toh(resp->mcc),
+          (le16toh(resp->mcc) >> 8) & 0xff, le16toh(resp->mcc) & 0xff,
+          le16toh(resp->cap), le16toh(resp->geo_info), resp->source_id,
+          le32toh(resp->n_channels));
 
     /* Update channel map for net80211 and our scan configuration. */
     iwx_init_channel_map(sc, NULL, resp->channels, resp->n_channels);
@@ -23820,6 +24037,11 @@ iwx_init_hw(struct iwx_softc *sc)
         goto err;
     }
     
+    {
+        uint32_t v = 0;
+        iwx_6g_mask = PE_parse_boot_argn("itlwm_6g", &v, sizeof(v)) ? v : 0;
+        XYLog("itlwm_6g mask=0x%x\n", iwx_6g_mask);
+    }
     if (sc->sc_nvm.lar_enabled) {
         err = iwx_send_update_mcc_cmd(sc, awdlRx ? awdlCountry : "ZZ");
         // A refused country must not take Wi-Fi down: fall back to the world domain.
@@ -23983,6 +24205,10 @@ iwx_init(struct _ifnet *ifp)
         return 0;
     }
     
+    XYLog("6GHz probe (init): %s\n", sc->sc_6ghz_probe_summary);
+    XYLog("6GHz probe (init): valid channels (p=passive only, i=indoor only): %s\n",
+        sc->sc_6ghz_probe_list);
+    sc->sc_6ghz_rx_logged = 0;
     ieee80211_begin_scan(ifp);
     
     /*
@@ -24152,6 +24378,7 @@ iwx_stop(struct _ifnet *ifp)
     iwx_del_task(sc, sc->sc_nswq, &sc->newstate_task);
     iwx_del_task(sc, systq, &sc->ba_task);
     iwx_del_task(sc, systq, &sc->mac_ctxt_task);
+    iwx_del_task(sc, systq, &sc->mcc_task);
     iwx_del_task(sc, systq, &sc->chan_ctxt_task);
     KASSERT(sc->task_refs.refs >= 1, "sc->task_refs.refs >= 1");
     //    refcnt_finalize(&sc->task_refs, "iwxstop");
@@ -25693,7 +25920,7 @@ const struct iwl_cfg iwlax211_2ax_cfg_so_gf_a0_long = {
 
 const struct iwl_cfg iwlax210_2ax_cfg_ty_gf_a0 = {
     .name = "Intel(R) Wi-Fi 6 AX210 160MHz",
-    .fwname = "iwlwifi-ty-a0-gf-a0-68.ucode",
+    .fwname = "iwlwifi-ty-a0-gf-a0-68.ucode", 
     .uhb_supported = 1,
     .device_family = IWX_DEVICE_FAMILY_AX210,
     .num_rbds = IWL_NUM_RBDS_AX210_HE,
@@ -27521,6 +27748,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
     task_set(&sc->newstate_task, iwx_newstate_task, sc, "iwx_newstate_task");
     task_set(&sc->ba_task, iwx_ba_task, sc, "iwx_ba_task");
     task_set(&sc->mac_ctxt_task, iwx_mac_ctxt_task, sc, "iwx_mac_ctxt_task");
+    task_set(&sc->mcc_task, iwx_mcc_task, sc, "iwx_mcc_task");
     task_set(&sc->chan_ctxt_task, iwx_chan_ctxt_task, sc, "iwx_chan_ctxt_task");
     
     ic->ic_node_alloc = iwx_node_alloc;

@@ -616,6 +616,9 @@ struct iwx_softc {
     /* Task for ERP/HT prot/slot-time/EDCA updates. */
     struct task        mac_ctxt_task;
     struct task        chan_ctxt_task;
+    char               sc_chub_alpha2[3]; /* country the firmware asked for */
+    uint8_t            sc_chub_source;
+    struct task        mcc_task; /* re-read the regulatory profile after an MCC change by the firmware */
 
 	bus_space_tag_t sc_st;
 	bus_space_handle_t sc_sh;
@@ -749,6 +752,11 @@ struct iwx_softc {
     int sc_low_latency_xtal;
     
     int sc_uhb_supported;
+    char sc_6ghz_probe_summary[160];   /* debug: 6 GHz regulatory probe */
+    char sc_6ghz_probe_list[256];
+    uint8_t sc_6ghz_psc[16];   /* valid 6 GHz PSC channel numbers (passive scan list) */
+    int sc_n_6ghz_psc;
+    int sc_6ghz_rx_logged;     /* WIP sniffing: frames logged since interface init */
 
 #if NBPFILTER > 0
 	caddr_t			sc_drvbpf;

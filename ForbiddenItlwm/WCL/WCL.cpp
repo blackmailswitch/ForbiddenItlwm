@@ -293,7 +293,8 @@ IOReturn AirportItlwmSkywalkInterface::wclCommandBody(OSObject *, void *a0, void
             *count = 0;
             ieee80211com *ic = self->fHalService->get80211Controller();
             for (unsigned i = 1; i <= IEEE80211_CHAN_MAX; ++i)
-                if (isset(ic->ic_chan_active, i) && ic->ic_channels[i].ic_freq)
+                if (isset(ic->ic_chan_active, i) && ic->ic_channels[i].ic_freq &&
+                    !IEEE80211_IS_CHAN_6GHZ(&ic->ic_channels[i]))
                     ++*count;
             return kIOReturnSuccess;
         }
@@ -303,7 +304,7 @@ IOReturn AirportItlwmSkywalkInterface::wclCommandBody(OSObject *, void *a0, void
             ieee80211com *ic = self->fHalService->get80211Controller();
             for (unsigned i = 1; i <= IEEE80211_CHAN_MAX && info->count < 400; ++i) {
                 const ieee80211_channel *channel = &ic->ic_channels[i];
-                if (!isset(ic->ic_chan_active, i) || !channel->ic_freq)
+                if (!isset(ic->ic_chan_active, i) || !channel->ic_freq || IEEE80211_IS_CHAN_6GHZ(channel))
                     continue;
                 auto &entry = info->channels[info->count++];
                 entry.channel = i;
@@ -566,7 +567,7 @@ void AirportItlwmSkywalkInterface::publishWCLBeacon(const ieee80211_node *node, 
     if (!node || node->ni_esslen > 32 || !AirportWCL::validIEs(ies, length))
         return;
     ieee80211com *ic = fHalService->get80211Controller();
-    if (!node->ni_chan || node->ni_chan == IEEE80211_CHAN_ANYC)
+    if (!node->ni_chan || node->ni_chan == IEEE80211_CHAN_ANYC || IEEE80211_IS_CHAN_6GHZ(node->ni_chan))
         return;
     unsigned channel = ieee80211_chan2ieee(ic, node->ni_chan);
     if (!channel || channel > 196)
@@ -1580,7 +1581,7 @@ IOReturn AirportItlwmSkywalkInterface::copyWCLChannels(void *data)
     ieee80211com *ic = fHalService->get80211Controller();
     for (unsigned i = 1; i <= IEEE80211_CHAN_MAX; ++i) {
         const ieee80211_channel *channel = &ic->ic_channels[i];
-        if (!isset(ic->ic_chan_active, i) || !channel->ic_freq)
+        if (!isset(ic->ic_chan_active, i) || !channel->ic_freq || IEEE80211_IS_CHAN_6GHZ(channel))
             continue;
         AirportWCL::appendChannel(*info, i, IEEE80211_IS_CHAN_5GHZ(channel),
             channel->ic_flags & IEEE80211_CHAN_DFS,
