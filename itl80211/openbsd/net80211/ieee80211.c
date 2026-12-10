@@ -321,6 +321,8 @@ ieee80211_mhz2ieee(u_int freq, u_int flags)
     }
 }
 
+int ieee80211_6ghz_join = 0;
+
 /*
  * Convert channel to IEEE channel number.
  */

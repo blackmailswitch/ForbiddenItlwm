@@ -941,8 +941,11 @@ ieee80211_he_supported(struct ieee80211com *ic, struct ieee80211_node *ni)
         (ni->ni_flags & (IEEE80211_NODE_HECAP | IEEE80211_NODE_HEOP)) !=
             (IEEE80211_NODE_HECAP | IEEE80211_NODE_HEOP))
         return 0;
-    if (ni->ni_he_oper_params & (IEEE80211_HE_OPERATION_TWT_REQUIRED |
-        IEEE80211_HE_OPERATION_6GHZ_OP_INFO))
+    if (ni->ni_he_oper_params & IEEE80211_HE_OPERATION_TWT_REQUIRED)
+        return 0;
+    if ((ni->ni_he_oper_params & IEEE80211_HE_OPERATION_6GHZ_OP_INFO) &&
+        !(ieee80211_6ghz_join && ni->ni_chan != IEEE80211_CHAN_ANYC &&
+          IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)))
         return 0;
     uint16_t tx = ieee80211_he_mcs_intersection(
         le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80),

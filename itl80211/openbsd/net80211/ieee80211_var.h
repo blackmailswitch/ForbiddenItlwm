@@ -799,6 +799,7 @@ u_int	ieee80211_chan2ieee(struct ieee80211com *,
 u_int	ieee80211_ieee2mhz(u_int, u_int);
 u_int	ieee80211_chan2hw(struct ieee80211com *,
 	    const struct ieee80211_channel *);
+extern int ieee80211_6ghz_join;	/* allow association on 6 GHz (test) */
 int	ieee80211_min_basic_rate(struct ieee80211com *);
 int	ieee80211_max_basic_rate(struct ieee80211com *);
 int	ieee80211_setmode(struct ieee80211com *, enum ieee80211_phymode);

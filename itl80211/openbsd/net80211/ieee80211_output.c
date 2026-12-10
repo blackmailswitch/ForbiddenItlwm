@@ -1767,7 +1767,7 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 	    ((ic->ic_flags & IEEE80211_F_HTON) ? sizeof(struct ieee80211_ie_htcap) + sizeof(struct ieee80211_wme_info) : 0) +
         (vht_on ? sizeof(struct ieee80211_ie_vhtcap) + 2 : 0) +
         ((ic->ic_flags & IEEE80211_F_HEON) ? (sizeof(struct ieee80211_he_cap_elem) + 2 + 1 + sizeof(struct ieee80211_he_mcs_nss_supp) + IEEE80211_HE_PPE_THRES_MAX_LEN) : 0)
-        + 9
+        + 9 + 5
 	);
 	if (m == NULL)
 		return NULL;
@@ -1822,17 +1822,30 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 #endif
 		frm = ieee80211_add_wpa(frm, ic, ni);
 	}
-	if (ic->ic_flags & IEEE80211_F_HTON) {
+	int is6g = IEEE80211_IS_CHAN_6GHZ(ni->ni_chan);
+	if ((ic->ic_flags & IEEE80211_F_HTON) && !is6g) {
 		frm = ieee80211_add_htcaps(frm, ic);
 		frm = ieee80211_add_wme_info(frm, ic);
 	}
     
-    if (vht_on)
+    if (vht_on && !is6g)
         frm = ieee80211_add_vhtcaps(frm, ic);
     
     ni->ni_he_requested = ieee80211_he_supported(ic, ni);
     if (ni->ni_he_requested)
         frm = ieee80211_add_hecaps(frm, ic);
+    if (is6g && ni->ni_he_requested) {
+        /*
+         * HE 6 GHz Band Capabilities (ext. element 59): min MPDU start
+         * spacing 0, max A-MPDU length exponent 7, max MPDU length 3 (11454),
+         * SM power save disabled (3), no RD responder / A-MSDU in A-MPDU.
+         */
+        *frm++ = IEEE80211_ELEMID_EXTENSION;
+        *frm++ = 3;
+        *frm++ = IEEE80211_ELEMID_EXT_HE_6GHZ_CAPA;
+        uint16_t cap6 = (7 << 3) | (3 << 6) | (3 << 9);
+        LE_WRITE_2(frm, cap6); frm += 2;
+    }
     /*
      * Append the Apple Device IE (OUI 00:17:f2, type 0x0a, TLV 0x00 len 1 val 0x04),
      * matching WCLWnmAgent::addAppleDeviceIE. iOS Personal Hotspot in hidden Instant

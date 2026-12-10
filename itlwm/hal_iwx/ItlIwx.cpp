@@ -1133,6 +1133,7 @@ static void awdlStopTimers();
 static uint32_t iwx_6g_mask = 0;
 #define IWX_6G_MCC_TASK 2
 #define IWX_6G_SCAN 4
+#define IWX_6G_JOIN 8
 #include <sys/pcireg.h>
 #include <net80211/ieee80211_priv.h>
 #include <pexpert/pexpert.h>
@@ -14764,9 +14765,9 @@ iwx_phy_ctxt_cmd_v3(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
     cmd.action = htole32(action);
     cmd.lmac_id = htole32(iwx_lmac_id(sc, chan));
     
-    cmd.ci.band = IEEE80211_IS_CHAN_2GHZ(chan) ?
-    IWX_PHY_BAND_24 : IWX_PHY_BAND_5;
-    cmd.ci.channel = htole32(ieee80211_chan2ieee(ic, chan));
+    cmd.ci.band = IEEE80211_IS_CHAN_6GHZ(chan) ? IWX_PHY_BAND_6 :
+    IEEE80211_IS_CHAN_2GHZ(chan) ? IWX_PHY_BAND_24 : IWX_PHY_BAND_5;
+    cmd.ci.channel = htole32(ieee80211_chan2hw(ic, chan));
     cmd.ci.width = iwx_get_channel_width(ic, chan);
     cmd.ci.ctrl_pos = iwx_get_ctrl_pos(ic, chan);
 
@@ -14820,9 +14821,9 @@ iwx_phy_ctxt_cmd_uhb(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
     cmd.action = htole32(action);
     cmd.apply_time = htole32(apply_time);
     
-    cmd.ci.band = IEEE80211_IS_CHAN_2GHZ(chan) ?
-    IWX_PHY_BAND_24 : IWX_PHY_BAND_5;
-    cmd.ci.channel = htole32(ieee80211_chan2ieee(ic, chan));
+    cmd.ci.band = IEEE80211_IS_CHAN_6GHZ(chan) ? IWX_PHY_BAND_6 :
+    IEEE80211_IS_CHAN_2GHZ(chan) ? IWX_PHY_BAND_24 : IWX_PHY_BAND_5;
+    cmd.ci.channel = htole32(ieee80211_chan2hw(ic, chan));
     cmd.ci.width = iwx_get_channel_width(ic, chan);
     cmd.ci.ctrl_pos = iwx_get_ctrl_pos(ic, chan);
 
@@ -14915,9 +14916,9 @@ iwx_phy_ctxt_cmd(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
     cmd.action = htole32(action);
     cmd.apply_time = htole32(apply_time);
     
-    cmd.ci.band = IEEE80211_IS_CHAN_2GHZ(chan) ?
-    IWX_PHY_BAND_24 : IWX_PHY_BAND_5;
-    cmd.ci.channel = ieee80211_chan2ieee(ic, chan);
+    cmd.ci.band = IEEE80211_IS_CHAN_6GHZ(chan) ? IWX_PHY_BAND_6 :
+    IEEE80211_IS_CHAN_2GHZ(chan) ? IWX_PHY_BAND_24 : IWX_PHY_BAND_5;
+    cmd.ci.channel = ieee80211_chan2hw(ic, chan);
     cmd.ci.width = iwx_get_channel_width(ic, chan);
     cmd.ci.ctrl_pos = iwx_get_ctrl_pos(ic, chan);
     
@@ -19347,7 +19348,7 @@ iwx_phy_ctxt_update(struct iwx_softc *sc, struct iwx_phy_ctxt *phyctxt,
                     struct ieee80211_channel *chan, uint8_t chains_static,
                     uint8_t chains_dynamic, uint32_t apply_time)
 {
-    uint16_t band_flags = (IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ);
+    uint16_t band_flags = (IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ | IEEE80211_CHAN_6GHZ);
     int err;
     
     if (isset(sc->sc_enabled_capa,
@@ -24041,6 +24042,7 @@ iwx_init_hw(struct iwx_softc *sc)
         uint32_t v = 0;
         iwx_6g_mask = PE_parse_boot_argn("itlwm_6g", &v, sizeof(v)) ? v : 0;
         XYLog("itlwm_6g mask=0x%x\n", iwx_6g_mask);
+        ieee80211_6ghz_join = (iwx_6g_mask & IWX_6G_JOIN) ? 1 : 0;
     }
     if (sc->sc_nvm.lar_enabled) {
         err = iwx_send_update_mcc_cmd(sc, awdlRx ? awdlCountry : "ZZ");
