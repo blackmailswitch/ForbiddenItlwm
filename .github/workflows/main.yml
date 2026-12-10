@@ -41,11 +41,14 @@ jobs:
           mkdir -p artifacts
           kext=$(find "build/${{ matrix.target }}" -maxdepth 2 -name 'ForbiddenItlwm.kext' | head -1)
           test -n "$kext"
-          ditto -c -k --keepParent "$kext" "artifacts/ForbiddenItlwm-${{ matrix.target }}-$(git rev-parse --short HEAD).zip"
+          # Only the folder name changes; the bundle id and executable stay as built.
+          mkdir -p package
+          ditto "$kext" package/AirportItlwm.kext
+          ditto -c -k --keepParent package/AirportItlwm.kext "artifacts/AirportItlwm-${{ matrix.target }}-$(git rev-parse --short HEAD).zip"
       - uses: actions/upload-artifact@v4
         with:
-          name: ForbiddenItlwm-${{ matrix.target }}
-          path: artifacts/ForbiddenItlwm-${{ matrix.target }}-*.zip
+          name: AirportItlwm-${{ matrix.target }}
+          path: artifacts/AirportItlwm-${{ matrix.target }}-*.zip
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
