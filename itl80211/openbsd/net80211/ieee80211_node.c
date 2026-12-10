@@ -1390,7 +1390,7 @@ ieee80211_node_choose_bss(struct ieee80211com *ic, int bgscan,
 {
     XYLog("%s\n", __FUNCTION__);
     struct ieee80211_node *ni, *nextbs, *selbs = NULL,
-    *selbs2 = NULL, *selbs5 = NULL;
+    *selbs2 = NULL, *selbs5 = NULL, *selbs6 = NULL;
     uint8_t min_5ghz_rssi;
     
     ni = RB_MIN(ieee80211_tree, &ic->ic_tree);
@@ -1413,17 +1413,23 @@ ieee80211_node_choose_bss(struct ieee80211com *ic, int bgscan,
             *curbs = ni;
         
         int fail = ieee80211_match_bss(ic, ni, bgscan);
+        if (ieee80211_6ghz_join && ni->ni_chan != IEEE80211_CHAN_ANYC &&
+            IEEE80211_IS_CHAN_6GHZ(ni->ni_chan))
+            XYLog("6GHz join: candidate %02x:%02x ch=%u match_bss fail=0x%x rssi=%d\n",
+                  ni->ni_bssid[4], ni->ni_bssid[5], ieee80211_chan2hw(ic, ni->ni_chan), fail, ni->ni_rssi);
         if (fail != 0) {
             DPRINTF(("%s ieee80211_match_bss==FALSE, ssid=%s, bssid=%s, %d\n", __FUNCTION__, ni->ni_essid, ether_sprintf(ni->ni_bssid), fail));
             continue;
         }
         
         if (ic->ic_caps & IEEE80211_C_SCANALLBAND) {
-            if (IEEE80211_IS_CHAN_2GHZ(ni->ni_chan) &&
+            if (IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)) {
+                if (selbs6 == NULL || ni->ni_rssi > selbs6->ni_rssi)
+                    selbs6 = ni;
+            } else if (IEEE80211_IS_CHAN_2GHZ(ni->ni_chan) &&
                 (selbs2 == NULL || ni->ni_rssi > selbs2->ni_rssi))
                 selbs2 = ni;
-            else if ((IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) ||
-                      IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)) &&
+            else if (IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) &&
                      (selbs5 == NULL || ni->ni_rssi > selbs5->ni_rssi))
                 selbs5 = ni;
         } else if (selbs == NULL || ni->ni_rssi > selbs->ni_rssi)
@@ -1445,6 +1451,11 @@ ieee80211_node_choose_bss(struct ieee80211com *ic, int bgscan,
     }
     if (selbs2 != NULL) {
         XYLog("%s 2ghz ssid_len=%d mac=..:%02x:%02x rssi=%d\n", __FUNCTION__, selbs2->ni_esslen, selbs2->ni_bssid[4], selbs2->ni_bssid[5], selbs2->ni_rssi);
+    }
+    if (selbs6 != NULL) {
+        /* Test mode (itlwm_6g bit 8): a usable 6 GHz BSS wins. */
+        XYLog("%s 6ghz selected mac=..:%02x:%02x rssi=%d\n", __FUNCTION__, selbs6->ni_bssid[4], selbs6->ni_bssid[5], selbs6->ni_rssi);
+        return selbs6;
     }
     if (selbs5 && (*ic->ic_node_checkrssi)(ic, selbs5))
         selbs = selbs5;
