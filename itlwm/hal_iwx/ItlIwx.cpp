@@ -16853,6 +16853,7 @@ iwx_umac_scan_fill_channels(struct iwx_softc *sc,
     struct ieee80211com *ic = &sc->sc_ic;
     struct ieee80211_channel *c;
     uint8_t nchan;
+    int n6g = 0;
     
     for (nchan = 0, c = &ic->ic_channels[1];
          c <= &ic->ic_channels[IEEE80211_CHAN_MAX] &&
@@ -16920,10 +16921,14 @@ iwx_umac_scan_fill_channels(struct iwx_softc *sc,
         if (!is6g && nativeScan.pending)
             chan->flags = htole32(ItlNativeScan::ssidMask(nativeScan.request));
 #endif
+        if (is6g)
+            n6g++;
         chan++;
         nchan++;
     }
     
+    if (iwx_6g_mask & IWX_6G_SCAN)
+        XYLog("6GHz scan: %d PSC channels of %d total (bgscan=%d)\n", n6g, nchan, bgscan);
     return nchan;
 }
 
