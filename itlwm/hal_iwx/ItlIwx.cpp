@@ -16870,10 +16870,13 @@ iwx_umac_scan_fill_channels(struct iwx_softc *sc,
                 !isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_SCAN_EXT_CHAN_VER))
                 continue;
 #ifdef AIRPORT_WCL
-            if (ic->ic_wcl_scan_requested && ic->ic_wcl_scan_restricted)
+            /* macOS sends restricted scans in a loop; in join-test mode
+             * (bit 8) 6 GHz PSC channels are scanned in those too. */
+            if (!(iwx_6g_mask & IWX_6G_JOIN) &&
+                ic->ic_wcl_scan_requested && ic->ic_wcl_scan_restricted)
                 continue;
 #else
-            if (nativeScan.pending)
+            if (!(iwx_6g_mask & IWX_6G_JOIN) && nativeScan.pending)
                 continue;
 #endif
             channel_num = hw;
