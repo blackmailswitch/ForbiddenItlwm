@@ -1843,7 +1843,8 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
         *frm++ = IEEE80211_ELEMID_EXTENSION;
         *frm++ = 3;
         *frm++ = IEEE80211_ELEMID_EXT_HE_6GHZ_CAPA;
-        uint16_t cap6 = (7 << 3) | (3 << 6) | (3 << 9);
+        /* as iwlwifi: density 4us (5), A-MPDU exp 7, max MPDU 11454 (2), SMPS disabled (3) */
+        uint16_t cap6 = (5 << 0) | (7 << 3) | (2 << 6) | (3 << 9);
         LE_WRITE_2(frm, cap6); frm += 2;
     }
     /*
