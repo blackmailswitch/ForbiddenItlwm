@@ -1098,8 +1098,15 @@ ieee80211_match_bss(struct ieee80211com *ic, struct ieee80211_node *ni,
         (ni->ni_esslen != ic->ic_des_esslen ||
          memcmp(ni->ni_essid, ic->ic_des_essid, ic->ic_des_esslen) != 0))
         fail |= IEEE80211_NODE_ASSOCFAIL_ESSID;
+    /*
+     * macOS pins the BSSID of the 2.4/5 GHz BSS it got from our scan
+     * results (6 GHz is hidden from it).  In 6 GHz test mode a 6 GHz BSS of
+     * the same SSID is allowed in its place.
+     */
     if ((ic->ic_flags & IEEE80211_F_DESBSSID) &&
-        !IEEE80211_ADDR_EQ(ic->ic_des_bssid, ni->ni_bssid))
+        !IEEE80211_ADDR_EQ(ic->ic_des_bssid, ni->ni_bssid) &&
+        !(ieee80211_6ghz_join && ni->ni_chan != IEEE80211_CHAN_ANYC &&
+          IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)))
         fail |= IEEE80211_NODE_ASSOCFAIL_BSSID;
     
     if (ic->ic_flags & IEEE80211_F_RSNON) {
