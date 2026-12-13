@@ -5762,6 +5762,9 @@ iwx_chan_ctxt_task(void *arg)
         return;
     }
     
+    XYLog("%s: phyctxt chan idx=%u ni_chan idx=%u ni_chw=%d\n", __FUNCTION__,
+          (unsigned)(in->in_phyctxt->channel - ic->ic_channels),
+          (unsigned)(in->in_ni.ni_chan - ic->ic_channels), (int)in->in_ni.ni_chw);
     err = that->iwx_phy_ctxt_update(sc, in->in_phyctxt,
                                     in->in_phyctxt->channel, chains, chains, 0);
     if (err) {
@@ -19362,6 +19365,8 @@ iwx_phy_ctxt_update(struct iwx_softc *sc, struct iwx_phy_ctxt *phyctxt,
     uint16_t band_flags = (IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ | IEEE80211_CHAN_6GHZ);
     int err;
     
+    XYLog("%s: new chan idx=%u caller=%p\n", __FUNCTION__,
+          (unsigned)(chan - sc->sc_ic.ic_channels), __builtin_return_address(0));
     if (isset(sc->sc_enabled_capa,
               IWX_UCODE_TLV_CAPA_BINDING_CDB_SUPPORT) &&
         (phyctxt->channel->ic_flags & band_flags) !=
@@ -19684,6 +19689,8 @@ iwx_run(struct iwx_softc *sc)
          (in->in_ni.ni_flags & IEEE80211_NODE_HT) ||
          (in->in_ni.ni_flags & IEEE80211_NODE_VHT) ||
          (in->in_ni.ni_flags & IEEE80211_NODE_HE))) {
+        XYLog("%s: updating PHY to ni_chan idx=%u\n", __FUNCTION__,
+              (unsigned)(in->in_ni.ni_chan - ic->ic_channels));
         err = iwx_phy_ctxt_update(sc, &sc->sc_phyctxt[0],
                                   in->in_ni.ni_chan, chains, chains, 0);
         if (err) {
