@@ -546,6 +546,8 @@ struct ScanRequest {
     uint32_t channelCount;
     uint8_t channels[32];
     uint8_t channels6GHz[32];
+    uint32_t rawChannel[12];
+    uint32_t rawFlags[12];
 };
 
 inline bool scanChannelSelected(const uint8_t *channels, bool restricted, unsigned channel) {
