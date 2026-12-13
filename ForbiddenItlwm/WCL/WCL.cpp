@@ -1633,8 +1633,15 @@ IOReturn AirportItlwmSkywalkInterface::copyWCLChannels(void *data)
         if (!isset(ic->ic_chan_active, ch) || !c.ic_freq) return '-';
         return (c.ic_flags & IEEE80211_CHAN_DFS) ? 'd' : (c.ic_flags & IEEE80211_CHAN_PASSIVE) ? 'p' : 'a';
     };
-    snprintf(last, sizeof(last), "#%u %.2s 6=%c 36=%c 44=%c 149=%c", ++queries, info->country, state(6),
-             state(36), state(44), state(149));
+    unsigned n6 = 0, n6active = 0;
+    for (unsigned i = 1; i <= IEEE80211_CHAN_MAX; ++i)
+        if (ic->ic_channels[i].ic_freq && IEEE80211_IS_CHAN_6GHZ(&ic->ic_channels[i])) {
+            n6++;
+            if (isset(ic->ic_chan_active, i))
+                n6active++;
+        }
+    snprintf(last, sizeof(last), "#%u %.2s 6=%c 36=%c 44=%c 149=%c 6G:%u/%u pub=%u", ++queries, info->country,
+             state(6), state(36), state(44), state(149), n6active, n6, (unsigned)info->count);
     instance->setProperty("ItlwmChannelsInfoLast", last);
     return info->count ? kIOReturnSuccess : kIOReturnNotReady;
 }
