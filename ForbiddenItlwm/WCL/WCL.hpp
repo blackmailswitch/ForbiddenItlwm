@@ -595,6 +595,7 @@ inline bool decodeScan(const void *buffer, size_t length, ScanRequest &out) {
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t *entry = p + 0x58 + size_t(i) * 12;
         uint32_t channel = read32(entry + 4), flags = read32(entry + 8);
+        if (i < 12) { out.rawChannel[i] = channel; out.rawFlags[i] = flags; }
         // Do not confuse 6 GHz channel numbers with overlapping 2.4 GHz ones.
         if (flags & 0x2000) {
             /* 6 GHz: real channel numbers 1, 5, ... 233, kept apart from 2.4/5 GHz. */

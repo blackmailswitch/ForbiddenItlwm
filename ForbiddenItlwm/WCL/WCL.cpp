@@ -494,6 +494,12 @@ IOReturn AirportItlwmSkywalkInterface::startWCLScan(apple80211ScanRequest *reque
         for (int k = 0; k < 32; k++)
             n6 += __builtin_popcount(scan.channels6GHz[k]);
         XYLog("WCL scan request: %u channels, %d of them 6 GHz\n", scan.channelCount, n6);
+        static int rawLogged;
+        if (rawLogged < 6) {
+            rawLogged++;
+            for (unsigned k = 0; k < scan.channelCount && k < 12; k++)
+                XYLog("WCL scan raw[%u]: ch=%u flags=0x%x\n", k, scan.rawChannel[k], scan.rawFlags[k]);
+        }
     }
     scanSource->setTimeoutMS(20000);
     if (ic->ic_state == IEEE80211_S_RUN) {
