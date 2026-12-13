@@ -52,6 +52,17 @@ static bool expose6GHz(void)
     return cached == 1;
 }
 
+/* itlwm_6g bit 32: also list 6 GHz in APPLE80211_IOC_SUPPORTED_CHANNELS (its Get failed in tests). */
+static bool expose6GHzChannelList(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        uint32_t v = 0;
+        cached = (PE_parse_boot_argn("itlwm_6g", &v, sizeof(v)) && (v & 32)) ? 1 : 0;
+    }
+    return cached == 1;
+}
+
 static int apple6GHzFlag(void)
 {
     static int cached = -1;
@@ -1094,7 +1105,7 @@ getSUPPORTED_CHANNELS(struct apple80211_sup_channel_data *ad)
     // Never past the reply's array (audit P-V03).
     for (int i = 0; i < IEEE80211_CHAN_MAX && ad->num_channels < APPLE80211_MAX_CHANNELS; i++) {
         if (ic->ic_channels[i].ic_freq != 0 &&
-            (expose6GHz() || !IEEE80211_IS_CHAN_6GHZ(&ic->ic_channels[i]))) {
+            (expose6GHzChannelList() || !IEEE80211_IS_CHAN_6GHZ(&ic->ic_channels[i]))) {
             ad->supported_channels[ad->num_channels].channel = appleChanNumber(ic, &ic->ic_channels[i]);
             ad->supported_channels[ad->num_channels].flags = ieeeChanFlag2appleScanFlagVentura(ic->ic_channels[i].ic_flags);
             ad->num_channels++;
