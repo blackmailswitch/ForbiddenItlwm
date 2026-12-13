@@ -3790,7 +3790,7 @@ getCARD_CAPABILITIES(OSObject *object,
     if (AirportWCL::itlwm6gBit(16)) {
         ieee80211com *ic6 = fHalService->get80211Controller();
         for (unsigned i = 1; i <= IEEE80211_CHAN_MAX; ++i)
-            if (isset(ic6->ic_chan_active, i) && IEEE80211_IS_CHAN_6GHZ(&ic6->ic_channels[i])) {
+            if (isset(ic6->ic_chan_avail, i) && ic6->ic_channels[i].ic_freq && IEEE80211_IS_CHAN_6GHZ(&ic6->ic_channels[i])) {
                 cd->capabilities[11] |= 0x40;
                 break;
             }

@@ -17,6 +17,21 @@
 #include <crypto/sha1.h>
 #include <WCLScanDiag.hpp>
 
+/*
+ * ieee80211_setmode() rebuilds ic_chan_active for the mode of the BSS being joined, so joining a 2.4 GHz BSS
+ * drops every 6 GHz channel from it although the regulatory domain still allows them (ic_chan_avail).
+ * What macOS is told about 6 GHz must follow the regulatory set, not the mode of the current link.
+ */
+static inline bool wclChanUsable(struct ieee80211com *ic, unsigned i)
+{
+    const struct ieee80211_channel *c = &ic->ic_channels[i];
+    if (!c->ic_freq)
+        return false;
+    if (IEEE80211_IS_CHAN_6GHZ(c))
+        return isset(ic->ic_chan_avail, i);
+    return isset(ic->ic_chan_active, i);
+}
+
 extern IOCommandGate *_fCommandGate;
 
 namespace {
@@ -293,7 +308,7 @@ IOReturn AirportItlwmSkywalkInterface::wclCommandBody(OSObject *, void *a0, void
             *count = 0;
             ieee80211com *ic = self->fHalService->get80211Controller();
             for (unsigned i = 1; i <= IEEE80211_CHAN_MAX; ++i)
-                if (isset(ic->ic_chan_active, i) && ic->ic_channels[i].ic_freq &&
+                if (wclChanUsable(ic, i) &&
                     (!IEEE80211_IS_CHAN_6GHZ(&ic->ic_channels[i]) || AirportWCL::itlwm6gBit(16)))
                     ++*count;
             return kIOReturnSuccess;
@@ -304,7 +319,7 @@ IOReturn AirportItlwmSkywalkInterface::wclCommandBody(OSObject *, void *a0, void
             ieee80211com *ic = self->fHalService->get80211Controller();
             for (unsigned i = 1; i <= IEEE80211_CHAN_MAX && info->count < 400; ++i) {
                 const ieee80211_channel *channel = &ic->ic_channels[i];
-                if (!isset(ic->ic_chan_active, i) || !channel->ic_freq)
+                if (!wclChanUsable(ic, i))
                     continue;
                 const bool six = IEEE80211_IS_CHAN_6GHZ(channel);
                 if (six && !AirportWCL::itlwm6gBit(16))
@@ -1609,7 +1624,7 @@ IOReturn AirportItlwmSkywalkInterface::copyWCLChannels(void *data)
     ieee80211com *ic = fHalService->get80211Controller();
     for (unsigned i = 1; i <= IEEE80211_CHAN_MAX; ++i) {
         const ieee80211_channel *channel = &ic->ic_channels[i];
-        if (!isset(ic->ic_chan_active, i) || !channel->ic_freq)
+        if (!wclChanUsable(ic, i))
             continue;
         const bool six = IEEE80211_IS_CHAN_6GHZ(channel);
         if (six && !AirportWCL::itlwm6gBit(16))
@@ -1637,7 +1652,7 @@ IOReturn AirportItlwmSkywalkInterface::copyWCLChannels(void *data)
     for (unsigned i = 1; i <= IEEE80211_CHAN_MAX; ++i)
         if (ic->ic_channels[i].ic_freq && IEEE80211_IS_CHAN_6GHZ(&ic->ic_channels[i])) {
             n6++;
-            if (isset(ic->ic_chan_active, i))
+            if (isset(ic->ic_chan_avail, i))
                 n6active++;
         }
     snprintf(last, sizeof(last), "#%u %.2s 6=%c 36=%c 44=%c 149=%c 6G:%u/%u pub=%u", ++queries, info->country,
