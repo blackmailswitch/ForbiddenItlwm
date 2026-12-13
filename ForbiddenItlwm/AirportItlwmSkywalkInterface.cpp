@@ -1101,6 +1101,10 @@ getSUPPORTED_CHANNELS(struct apple80211_sup_channel_data *ad)
         return kIOReturnError;
     ad->version = APPLE80211_VERSION;
     ad->num_channels = 0;
+    {
+        extern unsigned itlChanIoc[5];
+        itlChanIoc[4]++;
+    }
     struct ieee80211com *ic = fHalService->get80211Controller();
     // Never past the reply's array (audit P-V03).
     for (int i = 0; i < IEEE80211_CHAN_MAX && ad->num_channels < APPLE80211_MAX_CHANNELS; i++) {

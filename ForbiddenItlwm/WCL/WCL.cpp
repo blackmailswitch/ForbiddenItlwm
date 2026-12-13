@@ -22,6 +22,17 @@
  * drops every 6 GHz channel from it although the regulatory domain still allows them (ic_chan_avail).
  * What macOS is told about 6 GHz must follow the regulatory set, not the mode of the current link.
  */
+/* How often macOS reads each channel-related IOC: caps, CHANNELS_INFO, WCL_CHANNELS_INFO, VALID_COUNT, SUPPORTED. */
+unsigned itlChanIoc[5];
+static void itlPublishChanIoc(OSObject *o)
+{
+    char b[72];
+    snprintf(b, sizeof(b), "caps%u ci%u wci%u cnt%u sup%u", itlChanIoc[0], itlChanIoc[1], itlChanIoc[2],
+             itlChanIoc[3], itlChanIoc[4]);
+    if (auto s = OSDynamicCast(IOService, o))
+        s->setProperty("ItlwmChanIoc", b);
+}
+
 static inline bool wclChanUsable(struct ieee80211com *ic, unsigned i)
 {
     const struct ieee80211_channel *c = &ic->ic_channels[i];
@@ -304,6 +315,8 @@ IOReturn AirportItlwmSkywalkInterface::wclCommandBody(OSObject *, void *a0, void
         case 18: self->publishEarlyBssid(); return kIOReturnSuccess;
         case 13: return self->copyWCLChannels(a2);
         case 16: {  // getWCL_VALID_CHANNEL_COUNT, under the gate (audit ST04)
+            itlChanIoc[3]++;
+            itlPublishChanIoc(self->instance);
             auto *count = static_cast<unsigned long *>(a2);
             *count = 0;
             ieee80211com *ic = self->fHalService->get80211Controller();
@@ -314,6 +327,8 @@ IOReturn AirportItlwmSkywalkInterface::wclCommandBody(OSObject *, void *a0, void
             return kIOReturnSuccess;
         }
         case 17: {  // getWCL_CHANNELS_INFO, under the gate (audit ST04)
+            itlChanIoc[2]++;
+            itlPublishChanIoc(self->instance);
             auto info = static_cast<AirportWCL::ChannelInfo *>(a2);
             bzero(info, sizeof(*info));
             ieee80211com *ic = self->fHalService->get80211Controller();
@@ -1626,6 +1641,8 @@ IOReturn AirportItlwmSkywalkInterface::getCHANNELS_INFO(apple80211_channels_info
 
 IOReturn AirportItlwmSkywalkInterface::copyWCLChannels(void *data)
 {
+    itlChanIoc[1]++;
+    itlPublishChanIoc(instance);
     auto info = static_cast<AirportWCL::NativeChannelInfo *>(data);
     bzero(info, sizeof(*info));
     ieee80211com *ic = fHalService->get80211Controller();
