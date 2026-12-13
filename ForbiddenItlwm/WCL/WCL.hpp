@@ -281,7 +281,10 @@ struct NativeChannelInfo {
     uint8_t reserved1[2];
     uint32_t firmwareChannelSpec[400];
     uint32_t channelBitmap[400];
-    uint8_t reserved2[0x2720 - 0x1910];
+    uint8_t reserved2[400];
+    /* IO80211 derives the band itself (>14 means 5 GHz) and only this byte flags a 6 GHz channel. */
+    uint8_t sixGHz[400];
+    uint8_t reserved3[0x2720 - 0x1c30];
 };
 static_assert(sizeof(NativeChannelInfo) == 0x2720, "CHANNELS_INFO native size");
 static_assert(offsetof(NativeChannelInfo, country) == 8, "CHANNELS_INFO country");
@@ -295,14 +298,17 @@ static_assert(offsetof(NativeChannelInfo, supports40MHz) == 0x96e, "CHANNELS_INF
 static_assert(offsetof(NativeChannelInfo, supports80MHz) == 0xafe, "CHANNELS_INFO 80 MHz");
 static_assert(offsetof(NativeChannelInfo, firmwareChannelSpec) == 0xc90, "CHANNELS_INFO firmware chanspec");
 static_assert(offsetof(NativeChannelInfo, channelBitmap) == 0x12d0, "CHANNELS_INFO bitmap");
+static_assert(offsetof(NativeChannelInfo, sixGHz) == 0x1aa0, "CHANNELS_INFO 6 GHz flag");
 
 inline bool appendChannel(NativeChannelInfo &info, unsigned channel, bool fiveGHz,
-                          bool dfs, bool passive, bool supports40MHz, bool supports80MHz)
+                          bool dfs, bool passive, bool supports40MHz, bool supports80MHz,
+                          bool sixGHz = false)
 {
     if (!channel || channel > 255 || info.count >= 400)
         return false;
     unsigned index = info.count++;
-    uint16_t spec = uint16_t(channel | (fiveGHz ? 0xd000 : 0x1000));
+    uint16_t spec = uint16_t(channel | (sixGHz ? 0x5000 : fiveGHz ? 0xd000 : 0x1000));
+    info.sixGHz[index] = sixGHz;
     info.channelSpec[index] = spec;
     info.firmwareChannelSpec[index] = spec;
     info.channel[index] = channel;
@@ -310,7 +316,7 @@ inline bool appendChannel(NativeChannelInfo &info, unsigned channel, bool fiveGH
     info.passive[index] = passive;
     info.supports40MHz[index] = supports40MHz;
     info.supports80MHz[index] = supports80MHz;
-    info.channelBitmap[index] = 3U | (fiveGHz ? 4U : 0U) |
+    info.channelBitmap[index] = 3U | (sixGHz ? 0x200U : fiveGHz ? 4U : 0U) |
         (dfs ? 8U : 0U) | (passive ? 32U : 0U);
     return true;
 }

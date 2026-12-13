@@ -294,7 +294,7 @@ IOReturn AirportItlwmSkywalkInterface::wclCommandBody(OSObject *, void *a0, void
             ieee80211com *ic = self->fHalService->get80211Controller();
             for (unsigned i = 1; i <= IEEE80211_CHAN_MAX; ++i)
                 if (isset(ic->ic_chan_active, i) && ic->ic_channels[i].ic_freq &&
-                    !IEEE80211_IS_CHAN_6GHZ(&ic->ic_channels[i]))
+                    (!IEEE80211_IS_CHAN_6GHZ(&ic->ic_channels[i]) || AirportWCL::itlwm6gBit(16)))
                     ++*count;
             return kIOReturnSuccess;
         }
@@ -304,11 +304,17 @@ IOReturn AirportItlwmSkywalkInterface::wclCommandBody(OSObject *, void *a0, void
             ieee80211com *ic = self->fHalService->get80211Controller();
             for (unsigned i = 1; i <= IEEE80211_CHAN_MAX && info->count < 400; ++i) {
                 const ieee80211_channel *channel = &ic->ic_channels[i];
-                if (!isset(ic->ic_chan_active, i) || !channel->ic_freq || IEEE80211_IS_CHAN_6GHZ(channel))
+                if (!isset(ic->ic_chan_active, i) || !channel->ic_freq)
+                    continue;
+                const bool six = IEEE80211_IS_CHAN_6GHZ(channel);
+                if (six && !AirportWCL::itlwm6gBit(16))
                     continue;
                 auto &entry = info->channels[info->count++];
-                entry.channel = i;
-                entry.channelSpec = uint16_t(i | (IEEE80211_IS_CHAN_5GHZ(channel) ? 0xd000 : 0x1000));
+                const unsigned num = six ? ieee80211_chan2hw(ic, channel) : i;
+                entry.channel = num;
+                entry.channelSpec = uint16_t(num | (six ? 0x5000 : IEEE80211_IS_CHAN_5GHZ(channel) ? 0xd000 : 0x1000));
+                if (six)
+                    info->supports6GHz = 1;
                 if (channel->ic_flags & IEEE80211_CHAN_DFS)
                     entry.flags |= 2;
                 if (channel->ic_flags & IEEE80211_CHAN_PASSIVE)
@@ -1597,13 +1603,17 @@ IOReturn AirportItlwmSkywalkInterface::copyWCLChannels(void *data)
     ieee80211com *ic = fHalService->get80211Controller();
     for (unsigned i = 1; i <= IEEE80211_CHAN_MAX; ++i) {
         const ieee80211_channel *channel = &ic->ic_channels[i];
-        if (!isset(ic->ic_chan_active, i) || !channel->ic_freq || IEEE80211_IS_CHAN_6GHZ(channel))
+        if (!isset(ic->ic_chan_active, i) || !channel->ic_freq)
             continue;
-        AirportWCL::appendChannel(*info, i, IEEE80211_IS_CHAN_5GHZ(channel),
+        const bool six = IEEE80211_IS_CHAN_6GHZ(channel);
+        if (six && !AirportWCL::itlwm6gBit(16))
+            continue;
+        AirportWCL::appendChannel(*info, six ? ieee80211_chan2hw(ic, channel) : i,
+            IEEE80211_IS_CHAN_5GHZ(channel),
             channel->ic_flags & IEEE80211_CHAN_DFS,
             channel->ic_flags & IEEE80211_CHAN_PASSIVE,
             IEEE80211_IS_CHAN_HT40(channel) || IEEE80211_IS_CHAN_VHT40(channel),
-            IEEE80211_IS_CHAN_VHT80(channel));
+            IEEE80211_IS_CHAN_VHT80(channel) || six, six);
     }
     apple80211_country_code_data country = {};
     if (instance->getCOUNTRY_CODE(static_cast<OSObject *>(this), &country) == kIOReturnSuccess)
