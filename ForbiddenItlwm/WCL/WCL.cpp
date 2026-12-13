@@ -509,6 +509,13 @@ IOReturn AirportItlwmSkywalkInterface::startWCLScan(apple80211ScanRequest *reque
         for (int k = 0; k < 32; k++)
             n6 += __builtin_popcount(scan.channels6GHz[k]);
         XYLog("WCL scan request: %u channels, %d of them 6 GHz\n", scan.channelCount, n6);
+        if (scan.channelCount >= 12) {
+            char sum[160];
+            int o = snprintf(sum, sizeof(sum), "%u ch max%u:", scan.channelCount, scan.maxChannel);
+            for (int k = 0; k < 8 && scan.flagCount[k] && o < (int)sizeof(sum) - 16; k++)
+                o += snprintf(sum + o, sizeof(sum) - o, " 0x%x*%u", scan.flagValue[k], scan.flagCount[k]);
+            instance->setProperty("ItlwmFullScan", sum);
+        }
         static int rawLogged;
         if (rawLogged < 6) {
             rawLogged++;
