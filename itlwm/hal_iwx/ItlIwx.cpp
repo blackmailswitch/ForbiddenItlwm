@@ -1131,6 +1131,33 @@ static void awdlStopTimers();
  *   4  scan 6 GHz PSC channels
  */
 static uint32_t iwx_6g_mask = 0;
+#include <stdarg.h>
+#include <kern/clock.h>
+/* Newest-first event trace, exposed by the WCL channel info as ioreg "ItlwmMccTrace" (dmesg is too small). */
+char itlMccTraceBuf[480];
+static void itlMccTrace(const char *fmt, ...)
+{
+    char line[56];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line) - 8, fmt, ap);
+    va_end(ap);
+    clock_sec_t s; clock_usec_t u;
+    clock_get_system_microtime(&s, &u);
+    char out[72];
+    int n = snprintf(out, sizeof(out), "%u %s|", (unsigned)(s % 10000), line);
+    if (n <= 0)
+        return;
+    if ((size_t)n >= sizeof(itlMccTraceBuf))
+        n = sizeof(itlMccTraceBuf) - 1;
+    size_t keep = sizeof(itlMccTraceBuf) - 1 - n;
+    size_t have = strlen(itlMccTraceBuf);
+    if (have > keep)
+        have = keep;
+    memmove(itlMccTraceBuf + n, itlMccTraceBuf, have);
+    memcpy(itlMccTraceBuf, out, n);
+    itlMccTraceBuf[n + have] = 0;
+}
 #define IWX_6G_MCC_TASK 2
 #define IWX_6G_MCC_STICKY 128   /* keep the last real country when the firmware withdraws it (ZZ) */
 #define IWX_6G_SCAN 4
@@ -6155,6 +6182,7 @@ iwx_nvm_get(struct iwx_softc *sc)
     if (v4) {
         iwx_init_channel_map(sc, NULL,
                              rsp->regulatory.channel_profile, IWX_NUM_CHANNELS);
+        itlMccTrace("V nvm-init v4");
     } else {
         rsp_v3 = (struct iwx_nvm_get_info_rsp_v3 *)rsp;
         iwx_init_channel_map(sc, rsp_v3->regulatory.channel_profile,
@@ -18064,6 +18092,7 @@ iwx_mcc_update(struct iwx_softc *sc, struct iwx_mcc_chub_notif *notif)
 
     XYLog("MCC notification: firmware regulatory domain now '%s' (0x%x) source_id=%d\n",
           sc->sc_fw_mcc, le16toh(notif->mcc), notif->source_id);
+    itlMccTrace("N %s s%d", sc->sc_fw_mcc, notif->source_id);
     /* Like Linux: send the MCC the firmware asked for, with its source id. */
     sc->sc_chub_alpha2[0] = (le16toh(notif->mcc) >> 8) & 0xff;
     sc->sc_chub_alpha2[1] = le16toh(notif->mcc) & 0xff;
@@ -18103,6 +18132,7 @@ iwx_mcc_task(void *arg)
     if ((iwx_6g_mask & IWX_6G_MCC_STICKY) && withdrawn && sc->sc_chub_last_valid[0]) {
         /* The AP that taught the firmware its country is gone: without 6 GHz macOS stops scanning it. */
         XYLog("MCC task: keeping last country %s instead of %s\n", sc->sc_chub_last_valid, sc->sc_chub_alpha2);
+        itlMccTrace("K keep %s over %s", sc->sc_chub_last_valid, sc->sc_chub_alpha2);
         want = uint16_t(sc->sc_chub_last_valid[0] << 8 | sc->sc_chub_last_valid[1]);
         wantSource = IWX_MCC_SOURCE_WIFI;
     }
@@ -23535,7 +23565,12 @@ iwx_mcc_request(struct iwx_softc *sc, uint16_t country, uint8_t source, ItlAWDL:
         if (apply && requestGeneration == sc->sc_generation &&
             !(sc->sc_flags & IWX_FLAG_SHUTDOWN) &&
             le32toh(resp->status) <= IWX_MCC_RESP_SAME_CHAN_PROFILE)
+        {
             iwx_init_channel_map(sc, NULL, resp->channels, nchan);
+            itlMccTrace("A req%c%c mcc%c%c n%u st%u", country >> 8, country & 0xff,
+                        (le16toh(resp->mcc) >> 8) & 0xff, le16toh(resp->mcc) & 0xff, nchan,
+                        (unsigned)le32toh(resp->status));
+        }
     }
 out:
     iwx_free_resp(sc, &hcmd);

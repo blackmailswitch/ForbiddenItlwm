@@ -1643,6 +1643,10 @@ IOReturn AirportItlwmSkywalkInterface::copyWCLChannels(void *data)
     snprintf(last, sizeof(last), "#%u %.2s 6=%c 36=%c 44=%c 149=%c 6G:%u/%u pub=%u", ++queries, info->country,
              state(6), state(36), state(44), state(149), n6active, n6, (unsigned)info->count);
     instance->setProperty("ItlwmChannelsInfoLast", last);
+    {
+        extern char itlMccTraceBuf[480];
+        instance->setProperty("ItlwmMccTrace", itlMccTraceBuf);
+    }
     return info->count ? kIOReturnSuccess : kIOReturnNotReady;
 }
 
