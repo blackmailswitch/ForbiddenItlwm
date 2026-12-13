@@ -618,6 +618,7 @@ struct iwx_softc {
     struct task        chan_ctxt_task;
     char               sc_chub_alpha2[3]; /* country the firmware asked for */
     uint8_t            sc_chub_source;
+    char               sc_chub_last_valid[3]; /* last real country (not ZZ/00) the firmware reported */
     struct task        mcc_task; /* re-read the regulatory profile after an MCC change by the firmware */
 
 	bus_space_tag_t sc_st;

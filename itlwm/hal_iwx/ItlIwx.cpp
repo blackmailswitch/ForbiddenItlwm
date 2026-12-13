@@ -1132,6 +1132,7 @@ static void awdlStopTimers();
  */
 static uint32_t iwx_6g_mask = 0;
 #define IWX_6G_MCC_TASK 2
+#define IWX_6G_MCC_STICKY 128   /* keep the last real country when the firmware withdraws it (ZZ) */
 #define IWX_6G_SCAN 4
 #define IWX_6G_JOIN 8
 #include <sys/pcireg.h>
@@ -18068,6 +18069,9 @@ iwx_mcc_update(struct iwx_softc *sc, struct iwx_mcc_chub_notif *notif)
     sc->sc_chub_alpha2[1] = le16toh(notif->mcc) & 0xff;
     sc->sc_chub_alpha2[2] = '\0';
     sc->sc_chub_source = notif->source_id;
+    if (sc->sc_chub_alpha2[0] && sc->sc_chub_alpha2[0] != 'Z' && sc->sc_chub_alpha2[0] != '0') {
+        memcpy(sc->sc_chub_last_valid, sc->sc_chub_alpha2, 3);
+    }
     if (!(iwx_6g_mask & IWX_6G_MCC_TASK))
         return;
     ItlIwx *that = container_of(sc, ItlIwx, com);
@@ -18092,8 +18096,17 @@ iwx_mcc_task(void *arg)
     XYLog("MCC task: applying %s from the firmware (source_id=%d)\n",
           sc->sc_chub_alpha2, sc->sc_chub_source);
     ItlAWDL::MccSample sample{};
-    int err = that->iwx_mcc_request(sc, uint16_t(sc->sc_chub_alpha2[0] << 8 | sc->sc_chub_alpha2[1]),
-                                    sc->sc_chub_source, &sample, true);
+    uint16_t want = uint16_t(sc->sc_chub_alpha2[0] << 8 | sc->sc_chub_alpha2[1]);
+    uint8_t wantSource = sc->sc_chub_source;
+    const bool withdrawn = (sc->sc_chub_alpha2[0] == 'Z' && sc->sc_chub_alpha2[1] == 'Z') ||
+                           (sc->sc_chub_alpha2[0] == '0' && sc->sc_chub_alpha2[1] == '0');
+    if ((iwx_6g_mask & IWX_6G_MCC_STICKY) && withdrawn && sc->sc_chub_last_valid[0]) {
+        /* The AP that taught the firmware its country is gone: without 6 GHz macOS stops scanning it. */
+        XYLog("MCC task: keeping last country %s instead of %s\n", sc->sc_chub_last_valid, sc->sc_chub_alpha2);
+        want = uint16_t(sc->sc_chub_last_valid[0] << 8 | sc->sc_chub_last_valid[1]);
+        wantSource = IWX_MCC_SOURCE_WIFI;
+    }
+    int err = that->iwx_mcc_request(sc, want, wantSource, &sample, true);
     XYLog("MCC task result: err=%d status=%u mcc=0x%04x source=%u\n", err, sample.status, sample.mcc, sample.source);
     if (err)
         XYLog("%s: MCC task failed (error %d)\n", DEVNAME(sc), err);
