@@ -13,6 +13,7 @@
 #endif
 #include <sys/CTimeout.hpp>
 #include <libkern/c++/OSMetaClass.h>
+#include <pexpert/pexpert.h>
 #include <crypto/sha1.h>
 #include <net80211/ieee80211_node.h>
 #include <net80211/ieee80211_ioctl.h>
@@ -36,9 +37,30 @@ const char* hexdump(uint8_t *buf, size_t len) {
     return str;
 }
 
+/*
+ * 6 GHz test exposure (itlwm_6g bit 8).  Apple's band flag for 6 GHz is not
+ * documented in our headers: itlwm_6g_flag=<hex> overrides the default.
+ */
+static int apple6GHzFlag(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        uint32_t v = 0;
+        cached = PE_parse_boot_argn("itlwm_6g_flag", &v, sizeof(v)) ? (int)v : 0x2000;
+    }
+    return cached;
+}
+
+static uint32_t appleChanNumber(struct ieee80211com *ic, const struct ieee80211_channel *c)
+{
+    return IEEE80211_IS_CHAN_6GHZ(c) ? ieee80211_chan2hw(ic, c) : ieee80211_chan2ieee(ic, c);
+}
+
 static int ieeeChanFlag2appleScanFlagVentura(int flags)
 {
     int ret = 0;
+    if (flags & IEEE80211_CHAN_6GHZ)
+        ret |= apple6GHzFlag();
     if (flags & IEEE80211_CHAN_2GHZ)
         ret |= APPLE80211_C_FLAG_2GHZ;
     if (flags & IEEE80211_CHAN_5GHZ)
@@ -50,6 +72,8 @@ static int ieeeChanFlag2appleScanFlagVentura(int flags)
 static int ieeeChanFlag2apple(int flags, int bw)
 {
     int ret = 0;
+    if (flags & IEEE80211_CHAN_6GHZ)
+        ret |= apple6GHzFlag();
     if (flags & IEEE80211_CHAN_2GHZ)
         ret |= APPLE80211_C_FLAG_2GHZ;
     if (flags & IEEE80211_CHAN_5GHZ)
@@ -562,7 +586,7 @@ getCHANNEL(struct apple80211_channel_data *cd)
         memset(cd, 0, sizeof(apple80211_channel_data));
         cd->version = APPLE80211_VERSION;
         cd->channel.version = APPLE80211_VERSION;
-        cd->channel.channel = ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan);
+        cd->channel.channel = appleChanNumber(ic, ic->ic_bss->ni_chan);
         cd->channel.flags = ieeeChanFlag2apple(ic->ic_bss->ni_chan->ic_flags, ic->ic_bss->ni_chw);
         return kIOReturnSuccess;
     }
@@ -1058,8 +1082,9 @@ getSUPPORTED_CHANNELS(struct apple80211_sup_channel_data *ad)
     struct ieee80211com *ic = fHalService->get80211Controller();
     // Never past the reply's array (audit P-V03).
     for (int i = 0; i < IEEE80211_CHAN_MAX && ad->num_channels < APPLE80211_MAX_CHANNELS; i++) {
-        if (ic->ic_channels[i].ic_freq != 0 && !IEEE80211_IS_CHAN_6GHZ(&ic->ic_channels[i])) {
-            ad->supported_channels[ad->num_channels].channel = ieee80211_chan2ieee(ic, &ic->ic_channels[i]);
+        if (ic->ic_channels[i].ic_freq != 0 &&
+            (ieee80211_6ghz_join || !IEEE80211_IS_CHAN_6GHZ(&ic->ic_channels[i]))) {
+            ad->supported_channels[ad->num_channels].channel = appleChanNumber(ic, &ic->ic_channels[i]);
             ad->supported_channels[ad->num_channels].flags = ieeeChanFlag2appleScanFlagVentura(ic->ic_channels[i].ic_flags);
             ad->num_channels++;
         }
@@ -1311,7 +1336,7 @@ static int convertNodeToScanResult(ItlHalService *fHalService, struct ieee80211_
     result->asr_age = (uint32_t)(airport_up_time() - fNextNodeToSend->ni_age_ts);
     result->asr_cap = fNextNodeToSend->ni_capinfo;
     result->asr_channel.version = APPLE80211_VERSION;
-    result->asr_channel.channel = ieee80211_chan2ieee(fHalService->get80211Controller(), fNextNodeToSend->ni_chan);
+    result->asr_channel.channel = appleChanNumber(fHalService->get80211Controller(), fNextNodeToSend->ni_chan);
     result->asr_channel.flags = ieeeChanFlag2appleScanFlagVentura(fNextNodeToSend->ni_chan->ic_flags);
     result->asr_noise = -fHalService->getDriverInfo()->getBSSNoise();
     result->asr_rssi = -(0 - IWM_MIN_DBM - fNextNodeToSend->ni_rssi);
@@ -1360,8 +1385,8 @@ getSCAN_RESULT(struct apple80211_scan_result *sr)
             [](struct ieee80211_node *n) { return RB_NEXT(ieee80211_tree, unused, n); },   // RB_NEXT needs no tree
             [](struct ieee80211_node *n) -> const uint8_t * { return n->ni_macaddr; });
         /* 6 GHz BSSs are not reported to macOS yet: step past them. */
-        if (node == NULL || node->ni_chan == NULL || node->ni_chan == IEEE80211_CHAN_ANYC ||
-            !IEEE80211_IS_CHAN_6GHZ(node->ni_chan))
+        if (ieee80211_6ghz_join || node == NULL || node->ni_chan == NULL ||
+            node->ni_chan == IEEE80211_CHAN_ANYC || !IEEE80211_IS_CHAN_6GHZ(node->ni_chan))
             break;
         ItlScan::noteReturned(fScanCursor, node->ni_macaddr, RB_NEXT(ieee80211_tree, &ic->ic_tree, node) == NULL);
     }
