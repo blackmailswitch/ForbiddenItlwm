@@ -599,6 +599,11 @@ void AirportItlwmSkywalkInterface::publishWCLBeacon(const ieee80211_node *node, 
         itlScanDiag.notePassed(channel, ssid, ssidLength);
     memcpy(metadata->bssid, node->ni_bssid, 6);
     metadata->rssi = IWM_MIN_DBM + node->ni_rssi;
+    /* itlwm_6g bit 64: bias 6 GHz BSSs by +20 dB so macOS prefers them over the 2.4 GHz BSS of the same SSID. */
+    if (sixGHz && AirportWCL::itlwm6gBit(64)) {
+        int biased = int(metadata->rssi) + 20;
+        metadata->rssi = (decltype(metadata->rssi))(biased > -30 ? -30 : biased);
+    }
     metadata->interval = node->ni_intval;
     metadata->capability = node->ni_capinfo;
     metadata->flags = AirportWCL::SSIDPresent | AirportWCL::RSSIValid;
