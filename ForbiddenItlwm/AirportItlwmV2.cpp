@@ -3786,6 +3786,15 @@ getCARD_CAPABILITIES(OSObject *object,
         (1 << APPLE80211_CAP_AES_CCM) | (1 << APPLE80211_CAP_TKIP) : 0;
     cd->capabilities[1] &= ~(1 << (APPLE80211_CAP_WPA1 - 8));
     cd->capabilities[5] = 0x40; // Scan completion events.
+    // Native WCL is6GSupported reads capability byte 11, bit 6 (itlwm_6g bit 16 only).
+    if (AirportWCL::itlwm6gBit(16)) {
+        ieee80211com *ic6 = fHalService->get80211Controller();
+        for (unsigned i = 1; i <= IEEE80211_CHAN_MAX; ++i)
+            if (isset(ic6->ic_chan_active, i) && IEEE80211_IS_CHAN_6GHZ(&ic6->ic_channels[i])) {
+                cd->capabilities[11] |= 0x40;
+                break;
+            }
+    }
     /* Advertise SAE only with -itlwmwpa3; Apple80211Associate2 filters SAE on MFP + SAE bits. */
     if (fHalService->get80211Controller()->ic_wpa3) {
         cd->capabilities[6] |= 0x01;

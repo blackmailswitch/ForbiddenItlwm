@@ -567,10 +567,13 @@ void AirportItlwmSkywalkInterface::publishWCLBeacon(const ieee80211_node *node, 
     if (!node || node->ni_esslen > 32 || !AirportWCL::validIEs(ies, length))
         return;
     ieee80211com *ic = fHalService->get80211Controller();
-    if (!node->ni_chan || node->ni_chan == IEEE80211_CHAN_ANYC || IEEE80211_IS_CHAN_6GHZ(node->ni_chan))
+    if (!node->ni_chan || node->ni_chan == IEEE80211_CHAN_ANYC)
         return;
-    unsigned channel = ieee80211_chan2ieee(ic, node->ni_chan);
-    if (!channel || channel > 196)
+    const bool sixGHz = IEEE80211_IS_CHAN_6GHZ(node->ni_chan);
+    if (sixGHz && !AirportWCL::itlwm6gBit(16))
+        return;
+    unsigned channel = sixGHz ? ieee80211_chan2hw(ic, node->ni_chan) : ieee80211_chan2ieee(ic, node->ni_chan);
+    if (!channel || channel > (sixGHz ? 233U : 196U))
         return;
     size_t size = sizeof(AirportWCL::BeaconMetadata) + length;
     auto metadata = static_cast<AirportWCL::BeaconMetadata *>(IOMalloc(size));
@@ -578,7 +581,7 @@ void AirportItlwmSkywalkInterface::publishWCLBeacon(const ieee80211_node *node, 
         return;
     *metadata = {};
     metadata->ieLength = uint32_t(length);
-    metadata->channelSpec = uint16_t(channel | (IEEE80211_IS_CHAN_5GHZ(node->ni_chan) ? 0xd000 : 0x1000));
+    metadata->channelSpec = uint16_t(channel | (sixGHz ? 0x5000 : IEEE80211_IS_CHAN_5GHZ(node->ni_chan) ? 0xd000 : 0x1000));
     metadata->channel = channel;
     uint32_t ssidLength = node->ni_esslen;
     const uint8_t *ssid = node->ni_essid;
@@ -646,7 +649,8 @@ void AirportItlwmSkywalkInterface::publishWCLBeacon(const ieee80211_node *node, 
             memcpy(wclHiddenBssid, node->ni_bssid, sizeof(wclHiddenBssid));
         }
     }
-    if (scanPending && AirportWCL::scanChannelSelected(ic->ic_wcl_scan_channels, ic->ic_wcl_scan_restricted, channel))
+    if (scanPending && (sixGHz ||
+        AirportWCL::scanChannelSelected(ic->ic_wcl_scan_channels, ic->ic_wcl_scan_restricted, channel)))
         keepWCLScanResult(metadata, messageSize);
     wclPost(AirportWCL::ScanResult, metadata, messageSize, true);
     IOFree(metadata, size);
