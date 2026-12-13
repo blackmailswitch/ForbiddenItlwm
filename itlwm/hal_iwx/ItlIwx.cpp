@@ -14771,6 +14771,9 @@ iwx_phy_ctxt_cmd_v3(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
     cmd.ci.width = iwx_get_channel_width(ic, chan);
     cmd.ci.ctrl_pos = iwx_get_ctrl_pos(ic, chan);
 
+    XYLog("%s: chan idx=%u flags=0x%x bss_chw=%d state=%d\n", __FUNCTION__,
+          (unsigned)(chan - ic->ic_channels), (unsigned)chan->ic_flags,
+          ic->ic_bss ? (int)ic->ic_bss->ni_chw : -1, (int)ic->ic_state);
     XYLog("%s: 2ghz=%d, channel=%d, channel_width=%d pos=%d chains static=0x%x, dynamic=0x%x, "
           "rx_ant=0x%x, tx_ant=0x%x\n",
           __FUNCTION__,
@@ -19668,6 +19671,9 @@ iwx_run(struct iwx_softc *sc)
             return err;
     }
     
+    XYLog("%s: ni_chan idx=%u flags=0x%x ni_flags=0x%x chw=%d\n", __FUNCTION__,
+          (unsigned)(in->in_ni.ni_chan - ic->ic_channels), (unsigned)in->in_ni.ni_chan->ic_flags,
+          (unsigned)in->in_ni.ni_flags, (int)in->in_ni.ni_chw);
     if (in->in_ni.ni_chw == IEEE80211_CHAN_WIDTH_80P80) {
         /* Fallback to 20mhz VHT */
         in->in_ni.ni_chw = IEEE80211_CHAN_WIDTH_20;
