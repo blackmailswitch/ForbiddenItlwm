@@ -482,6 +482,13 @@ IOReturn AirportItlwmSkywalkInterface::startWCLScan(apple80211ScanRequest *reque
     memcpy(ic->ic_wcl_scan_ssid, scan.ssid, sizeof(scan.ssid));
     ic->ic_wcl_scan_restricted = scan.channelCount != 0;
     memcpy(ic->ic_wcl_scan_channels, scan.channels, sizeof(scan.channels));
+    memcpy(ic->ic_wcl_scan_channels6GHz, scan.channels6GHz, sizeof(scan.channels6GHz));
+    if (AirportWCL::itlwm6gBit(16)) {
+        int n6 = 0;
+        for (int k = 0; k < 32; k++)
+            n6 += __builtin_popcount(scan.channels6GHz[k]);
+        XYLog("WCL scan request: %u channels, %d of them 6 GHz\n", scan.channelCount, n6);
+    }
     scanSource->setTimeoutMS(20000);
     if (ic->ic_state == IEEE80211_S_RUN) {
         ieee80211_begin_cache_bgscan(&ic->ic_if);

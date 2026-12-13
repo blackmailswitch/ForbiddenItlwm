@@ -539,6 +539,7 @@ struct ScanRequest {
     uint8_t bssid[6];
     uint32_t channelCount;
     uint8_t channels[32];
+    uint8_t channels6GHz[32];
 };
 
 inline bool scanChannelSelected(const uint8_t *channels, bool restricted, unsigned channel) {
@@ -587,7 +588,13 @@ inline bool decodeScan(const void *buffer, size_t length, ScanRequest &out) {
         const uint8_t *entry = p + 0x58 + size_t(i) * 12;
         uint32_t channel = read32(entry + 4), flags = read32(entry + 8);
         // Do not confuse 6 GHz channel numbers with overlapping 2.4 GHz ones.
-        if (!channel || channel > 196 || (flags & 0x2000))
+        if (flags & 0x2000) {
+            /* 6 GHz: real channel numbers 1, 5, ... 233, kept apart from 2.4/5 GHz. */
+            if (channel >= 1 && channel <= 233 && (channel - 1) % 4 == 0 && !(flags & (0x8 | 0x10)))
+                out.channels6GHz[channel / 8] |= 1U << (channel % 8);
+            continue;
+        }
+        if (!channel || channel > 196)
             continue;
         if (((flags & 0x8) && channel > 14) || ((flags & 0x10) && channel <= 14))
             continue;

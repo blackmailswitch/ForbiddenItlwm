@@ -16873,13 +16873,22 @@ iwx_umac_scan_fill_channels(struct iwx_softc *sc,
         if (is6g) {
             /* 6 GHz: passive scan of the PSC channels, on full scans only. */
             uint8_t hw = IEEE80211_6GHZ_HWCHAN(ieee80211_chan2ieee(ic, c));
-            if (!(iwx_6g_mask & IWX_6G_SCAN) || bgscan || (hw % 16) != 5 ||
+            bool wcl6 = false;   /* macOS listed 6 GHz channels itself (itlwm_6g bit 16) */
+#ifdef AIRPORT_WCL
+            if ((iwx_6g_mask & 16) && ic->ic_wcl_scan_requested && ic->ic_wcl_scan_restricted) {
+                for (int k = 0; k < 32; k++)
+                    if (ic->ic_wcl_scan_channels6GHz[k]) { wcl6 = true; break; }
+                if (wcl6 && !AirportWCL::scanChannelSelected(ic->ic_wcl_scan_channels6GHz, true, hw))
+                    continue;
+            }
+#endif
+            if (!(iwx_6g_mask & IWX_6G_SCAN) || bgscan || (!wcl6 && (hw % 16) != 5) ||
                 !isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_SCAN_EXT_CHAN_VER))
                 continue;
 #ifdef AIRPORT_WCL
             /* macOS sends restricted scans in a loop; in join-test mode
              * (bit 8) 6 GHz PSC channels are scanned in those too. */
-            if (!(iwx_6g_mask & IWX_6G_JOIN) &&
+            if (!wcl6 && !(iwx_6g_mask & IWX_6G_JOIN) &&
                 ic->ic_wcl_scan_requested && ic->ic_wcl_scan_restricted)
                 continue;
 #else
