@@ -1105,7 +1105,7 @@ ieee80211_match_bss(struct ieee80211com *ic, struct ieee80211_node *ni,
      */
     if ((ic->ic_flags & IEEE80211_F_DESBSSID) &&
         !IEEE80211_ADDR_EQ(ic->ic_des_bssid, ni->ni_bssid) &&
-        !(ieee80211_6ghz_join && ni->ni_chan != IEEE80211_CHAN_ANYC &&
+        !(ieee80211_6ghz_join && !ieee80211_6ghz_expose && ni->ni_chan != IEEE80211_CHAN_ANYC &&
           IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)))
         fail |= IEEE80211_NODE_ASSOCFAIL_BSSID;
     
@@ -1459,9 +1459,14 @@ ieee80211_node_choose_bss(struct ieee80211com *ic, int bgscan,
     if (selbs2 != NULL) {
         XYLog("%s 2ghz ssid_len=%d mac=..:%02x:%02x rssi=%d\n", __FUNCTION__, selbs2->ni_esslen, selbs2->ni_bssid[4], selbs2->ni_bssid[5], selbs2->ni_rssi);
     }
-    if (selbs6 != NULL) {
+    if (selbs6 != NULL && !ieee80211_6ghz_expose) {
         /* Test mode (itlwm_6g bit 8): a usable 6 GHz BSS wins. */
         XYLog("%s 6ghz selected mac=..:%02x:%02x rssi=%d\n", __FUNCTION__, selbs6->ni_bssid[4], selbs6->ni_bssid[5], selbs6->ni_rssi);
+        return selbs6;
+    }
+    if (selbs6 != NULL && selbs5 == NULL && selbs2 == NULL) {
+        /* macOS pinned the 6 GHz BSSID itself (itlwm_6g bit 16). */
+        XYLog("%s 6ghz selected (macOS choice) mac=..:%02x:%02x\n", __FUNCTION__, selbs6->ni_bssid[4], selbs6->ni_bssid[5]);
         return selbs6;
     }
     if (selbs5 && (*ic->ic_node_checkrssi)(ic, selbs5))
