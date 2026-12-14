@@ -988,6 +988,20 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
                 break;
             }
         }
+        if (itl6gLast.valid && itl6gLast.ssidlen == join.ssidLength &&
+            !memcmp(itl6gLast.ssid, join.ssid, join.ssidLength) &&
+            !IEEE80211_ADDR_EQ(itl6gLast.bssid, join.bssid)) {
+            /* the node tree no longer holds the 6 GHz BSS: use the remembered one; the join scan finds it */
+            bool inTree = false;
+            for (ieee80211_node *n = RB_MIN(ieee80211_tree, &ic->ic_tree); n; n = RB_NEXT(ieee80211_tree, &ic->ic_tree, n))
+                if (IEEE80211_ADDR_EQ(n->ni_bssid, join.bssid) && n->ni_chan && n->ni_chan != IEEE80211_CHAN_ANYC &&
+                    IEEE80211_IS_CHAN_6GHZ(n->ni_chan))
+                    inTree = true;
+            if (!inTree) {
+                itlWCLTrace('7', itl6gLast.bssid[5], join.bssid[5], itl6gLast.chan);
+                memcpy(join.bssid, itl6gLast.bssid, 6);
+            }
+        }
     }
     ic->ic_des_esslen = join.ssidLength;
     memcpy(ic->ic_des_essid, join.ssid, sizeof(ic->ic_des_essid));
