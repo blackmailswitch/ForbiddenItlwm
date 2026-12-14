@@ -1231,6 +1231,9 @@ ieee80211_setmode(struct ieee80211com *ic, enum ieee80211_phymode mode)
                 setbit(ic->ic_chan_active, i);
         } else if ((c->ic_flags & modeflags) != 0)
             setbit(ic->ic_chan_active, i);
+        else if (mode == IEEE80211_MODE_11AX && IEEE80211_IS_CHAN_6GHZ(c))
+            /* 6 GHz channels carry neither HT nor VHT; HE is their only mode, so they stay active in it */
+            setbit(ic->ic_chan_active, i);
     }
     /*
      * If no current/default channel is setup or the current
