@@ -1392,6 +1392,7 @@ ieee80211_node_join_bss(struct ieee80211com *ic, struct ieee80211_node *selbs, i
 }
 
 char itl6gCandBuf[400];
+char itlPassBuf[480];
 
 struct ieee80211_node *
 ieee80211_node_choose_bss(struct ieee80211com *ic, int bgscan,
@@ -1403,6 +1404,10 @@ ieee80211_node_choose_bss(struct ieee80211com *ic, int bgscan,
     uint8_t min_5ghz_rssi;
     
     ni = RB_MIN(ieee80211_tree, &ic->ic_tree);
+    snprintf(itlPassBuf, sizeof(itlPassBuf), "want %02x:%02x:%02x:%02x:%02x:%02x f%d |",
+             ic->ic_des_bssid[0], ic->ic_des_bssid[1], ic->ic_des_bssid[2],
+             ic->ic_des_bssid[3], ic->ic_des_bssid[4], ic->ic_des_bssid[5],
+             (ic->ic_flags & IEEE80211_F_DESBSSID) ? 1 : 0);
     
     for (; ni != NULL; ni = nextbs) {
         nextbs = RB_NEXT(ieee80211_tree, &ic->ic_tree, ni);
@@ -1444,6 +1449,15 @@ ieee80211_node_choose_bss(struct ieee80211com *ic, int bgscan,
                      ni->ni_capinfo, ni->ni_rsnprotos, ni->ni_rsnakms,
                      (ic->ic_flags & IEEE80211_F_DESBSSID) ? 1 : 0,
                      ic->ic_rsnprotos, ic->ic_rsnakms);
+        }
+        if (ni->ni_chan != IEEE80211_CHAN_ANYC) {
+            /* every node of the last pass: chan, bssid tail, fail flags, AKMs */
+            size_t l = strlen(itlPassBuf);
+            if (l + 48 < sizeof(itlPassBuf))
+                snprintf(itlPassBuf + l, sizeof(itlPassBuf) - l,
+                         "c%u %02x:%02x:%02x f%x a%x|",
+                         ieee80211_chan2hw(ic, ni->ni_chan), ni->ni_bssid[3],
+                         ni->ni_bssid[4], ni->ni_bssid[5], fail, ni->ni_rsnakms);
         }
         if (ieee80211_6ghz_join && ni->ni_chan != IEEE80211_CHAN_ANYC &&
             IEEE80211_IS_CHAN_6GHZ(ni->ni_chan))
