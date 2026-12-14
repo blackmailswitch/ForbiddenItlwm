@@ -18,6 +18,7 @@
 #include <WCLScanDiag.hpp>
 
 extern "C" char itl6gCandBuf[400];
+extern "C" char itlHeWhy[200];
 extern "C" char itlPassBuf[480];
 
 /*
@@ -1732,6 +1733,7 @@ IOReturn AirportItlwmSkywalkInterface::copyWCLChannels(void *data)
         instance->setProperty("ItlwmMccTrace", itlMccTraceBuf);
         instance->setProperty("ItlwmCand6G", itl6gCandBuf);
         instance->setProperty("ItlwmPass", itlPassBuf);
+        instance->setProperty("ItlwmHeWhy", itlHeWhy);
     }
     return info->count ? kIOReturnSuccess : kIOReturnNotReady;
 }

@@ -932,6 +932,9 @@ ieee80211_vht_negotiate(struct ieee80211com *ic, struct ieee80211_node *ni)
     XYLog("%s chan_width=%s support_160=%d support_80_80=%d\n", __FUNCTION__, ieee80211_chan_width_name[ni->ni_chw], support_160, support_80_80);
 }
 
+int itlHeFail;
+char itlHeWhy[200];
+
 int
 ieee80211_he_supported(struct ieee80211com *ic, struct ieee80211_node *ni)
 {
@@ -940,13 +943,13 @@ ieee80211_he_supported(struct ieee80211com *ic, struct ieee80211_node *ni)
         (ic->ic_userflags & IEEE80211_F_NOVHT) ||
         (ni->ni_flags & (IEEE80211_NODE_HECAP | IEEE80211_NODE_HEOP)) !=
             (IEEE80211_NODE_HECAP | IEEE80211_NODE_HEOP))
-        return 0;
+        { itlHeFail = 1; return 0; }
     if (ni->ni_he_oper_params & IEEE80211_HE_OPERATION_TWT_REQUIRED)
-        return 0;
+        { itlHeFail = 2; return 0; }
     if ((ni->ni_he_oper_params & IEEE80211_HE_OPERATION_6GHZ_OP_INFO) &&
         !(ieee80211_6ghz_join && ni->ni_chan != IEEE80211_CHAN_ANYC &&
           IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)))
-        return 0;
+        { itlHeFail = 3; return 0; }
     uint16_t tx = ieee80211_he_mcs_intersection(
         le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80),
         le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_80));
@@ -954,19 +957,20 @@ ieee80211_he_supported(struct ieee80211com *ic, struct ieee80211_node *ni)
         le16toh(ic->ic_he_mcs_nss_supp.rx_mcs_80),
         le16toh(ni->ni_he_mcs_nss_supp.tx_mcs_80));
     if ((tx & 3) == 3 || (rx & 3) == 3)
-        return 0;
+        { itlHeFail = 4; return 0; }
     if ((ic->ic_flags & IEEE80211_F_WEPON) ||
         ((ic->ic_flags & IEEE80211_F_RSNON) &&
          (ni->ni_rsnciphers & (IEEE80211_CIPHER_USEGROUP | IEEE80211_CIPHER_TKIP))))
-        return 0;
+        { itlHeFail = 5; return 0; }
     /* Both directions must meet the AP's Basic HE-MCS/NSS set. */
     for (unsigned i = 0; i < 8; i++) {
         unsigned basic = (ni->ni_he_oper_nss_set >> (2 * i)) & 3;
         unsigned t = (tx >> (2 * i)) & 3, r = (rx >> (2 * i)) & 3;
         if (basic != 3 && (t == 3 || r == 3 || t < basic || r < basic ||
             (basic == 2 && !(ni->ni_he_cap_elem.phy_cap_info[1] & IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD))))
-            return 0;
+            { itlHeFail = 6; return 0; }
     }
+    itlHeFail = 0;
     return 1;
 }
 
@@ -978,6 +982,15 @@ ieee80211_he_negotiate(struct ieee80211com *ic, struct ieee80211_node *ni)
     ni->ni_he_tx_nss = 0;
     /* A 6 GHz BSS has no HT or VHT elements (HE only), so HT is required only below 6 GHz. */
     const bool six = ni->ni_chan != IEEE80211_CHAN_ANYC && IEEE80211_IS_CHAN_6GHZ(ni->ni_chan);
+    {
+        int sup = ieee80211_he_supported(ic, ni);
+        snprintf(itlHeWhy, sizeof(itlHeWhy),
+                 "six%d req%d sup%d fail%d ht%d qos%d flags0x%x modecaps0x%x heon%d oper0x%x",
+                 six, ni->ni_he_requested, sup, itlHeFail,
+                 (ni->ni_flags & IEEE80211_NODE_HT) ? 1 : 0, (ni->ni_flags & IEEE80211_NODE_QOS) ? 1 : 0,
+                 (unsigned)ni->ni_flags, (unsigned)ic->ic_modecaps,
+                 (ic->ic_flags & IEEE80211_F_HEON) ? 1 : 0, (unsigned)ni->ni_he_oper_params);
+    }
     if (!ni->ni_he_requested || !ieee80211_he_supported(ic, ni) ||
         (!six && !(ni->ni_flags & IEEE80211_NODE_HT)) || !(ni->ni_flags & IEEE80211_NODE_QOS))
         return;
