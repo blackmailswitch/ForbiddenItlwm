@@ -991,6 +991,9 @@ ieee80211_he_negotiate(struct ieee80211com *ic, struct ieee80211_node *ni)
                  (unsigned)ni->ni_flags, (unsigned)ic->ic_modecaps,
                  (ic->ic_flags & IEEE80211_F_HEON) ? 1 : 0, (unsigned)ni->ni_he_oper_params);
     }
+    /* HE implies QoS (WMM); a 6 GHz association response need not carry the element the QoS flag comes from. */
+    if (six && ni->ni_he_requested && itlHeFail == 0 && !(ni->ni_flags & IEEE80211_NODE_QOS))
+        ni->ni_flags |= IEEE80211_NODE_QOS;
     if (!ni->ni_he_requested || !ieee80211_he_supported(ic, ni) ||
         (!six && !(ni->ni_flags & IEEE80211_NODE_HT)) || !(ni->ni_flags & IEEE80211_NODE_QOS))
         return;
