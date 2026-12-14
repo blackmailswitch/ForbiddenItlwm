@@ -976,8 +976,10 @@ ieee80211_he_negotiate(struct ieee80211com *ic, struct ieee80211_node *ni)
     ni->ni_flags &= ~IEEE80211_NODE_HE;
     ni->ni_he_txrate_kbps = 0;
     ni->ni_he_tx_nss = 0;
+    /* A 6 GHz BSS has no HT or VHT elements (HE only), so HT is required only below 6 GHz. */
+    const bool six = ni->ni_chan != IEEE80211_CHAN_ANYC && IEEE80211_IS_CHAN_6GHZ(ni->ni_chan);
     if (!ni->ni_he_requested || !ieee80211_he_supported(ic, ni) ||
-        !(ni->ni_flags & IEEE80211_NODE_HT) || !(ni->ni_flags & IEEE80211_NODE_QOS))
+        (!six && !(ni->ni_flags & IEEE80211_NODE_HT)) || !(ni->ni_flags & IEEE80211_NODE_QOS))
         return;
     uint16_t tx = ieee80211_he_mcs_intersection(le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80),
         le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_80));
