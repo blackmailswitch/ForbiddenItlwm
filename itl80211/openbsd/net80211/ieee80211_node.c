@@ -1391,6 +1391,8 @@ ieee80211_node_join_bss(struct ieee80211com *ic, struct ieee80211_node *selbs, i
     }
 }
 
+char itl6gCandBuf[400];
+
 struct ieee80211_node *
 ieee80211_node_choose_bss(struct ieee80211com *ic, int bgscan,
                           struct ieee80211_node **curbs)
@@ -1420,6 +1422,29 @@ ieee80211_node_choose_bss(struct ieee80211com *ic, int bgscan,
             *curbs = ni;
         
         int fail = ieee80211_match_bss(ic, ni, bgscan);
+        if (ni->ni_chan != IEEE80211_CHAN_ANYC &&
+            IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)) {
+            /* persistent journal (ioreg ItlwmCand6G): what the 6 GHz BSS
+             * advertises vs. what macOS asked for */
+            static int cand6g_n;
+            char ess[IEEE80211_NWID_LEN + 1], des[IEEE80211_NWID_LEN + 1];
+            int i;
+            for (i = 0; i < ni->ni_esslen && i < IEEE80211_NWID_LEN; i++)
+                ess[i] = (ni->ni_essid[i] >= 32 && ni->ni_essid[i] < 127) ? ni->ni_essid[i] : '?';
+            ess[i] = 0;
+            for (i = 0; i < ic->ic_des_esslen && i < IEEE80211_NWID_LEN; i++)
+                des[i] = (ic->ic_des_essid[i] >= 32 && ic->ic_des_essid[i] < 127) ? ic->ic_des_essid[i] : '?';
+            des[i] = 0;
+            snprintf(itl6gCandBuf, sizeof(itl6gCandBuf),
+                     "#%d ch%u %02x:%02x rssi%d fail0x%x ssid[%d]='%s' want[%d]='%s' "
+                     "cap0x%x rsnp0x%x akm0x%x desbssid%d desrsnp0x%x desakm0x%x",
+                     ++cand6g_n, ieee80211_chan2hw(ic, ni->ni_chan),
+                     ni->ni_bssid[4], ni->ni_bssid[5], ni->ni_rssi, fail,
+                     ni->ni_esslen, ess, ic->ic_des_esslen, des,
+                     ni->ni_capinfo, ni->ni_rsnprotos, ni->ni_rsnakms,
+                     (ic->ic_flags & IEEE80211_F_DESBSSID) ? 1 : 0,
+                     ic->ic_rsnprotos, ic->ic_rsnakms);
+        }
         if (ieee80211_6ghz_join && ni->ni_chan != IEEE80211_CHAN_ANYC &&
             IEEE80211_IS_CHAN_6GHZ(ni->ni_chan))
             XYLog("6GHz join: candidate %02x:%02x ch=%u match_bss fail=0x%x rssi=%d\n",

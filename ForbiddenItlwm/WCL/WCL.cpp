@@ -17,6 +17,8 @@
 #include <crypto/sha1.h>
 #include <WCLScanDiag.hpp>
 
+extern "C" char itl6gCandBuf[400];
+
 /*
  * ieee80211_setmode() rebuilds ic_chan_active for the mode of the BSS being joined, so joining a 2.4 GHz BSS
  * drops every 6 GHz channel from it although the regulatory domain still allows them (ic_chan_avail).
@@ -1685,6 +1687,7 @@ IOReturn AirportItlwmSkywalkInterface::copyWCLChannels(void *data)
     {
         extern char itlMccTraceBuf[480];
         instance->setProperty("ItlwmMccTrace", itlMccTraceBuf);
+        instance->setProperty("ItlwmCand6G", itl6gCandBuf);
     }
     return info->count ? kIOReturnSuccess : kIOReturnNotReady;
 }
