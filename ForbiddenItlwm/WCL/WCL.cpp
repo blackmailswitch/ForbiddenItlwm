@@ -973,6 +973,22 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
             return kIOReturnBadArgument;
         }
     }
+    /*
+     * itlwm_6g bit 256 (experiment): macOS pins the BSSID it cached from an earlier 2.4/5 GHz scan. If the SSID
+     * has a 6 GHz BSS, join that one instead.
+     */
+    if (AirportWCL::itlwm6gBit(256) && join.ssidLength) {
+        for (ieee80211_node *n = RB_MIN(ieee80211_tree, &ic->ic_tree); n; n = RB_NEXT(ieee80211_tree, &ic->ic_tree, n)) {
+            if (!n->ni_fails && n->ni_chan && n->ni_chan != IEEE80211_CHAN_ANYC && IEEE80211_IS_CHAN_6GHZ(n->ni_chan) &&
+                n->ni_esslen == join.ssidLength && !memcmp(n->ni_essid, join.ssid, join.ssidLength)) {
+                if (!IEEE80211_ADDR_EQ(n->ni_bssid, join.bssid)) {
+                    itlWCLTrace('6', n->ni_bssid[5], join.bssid[5], ieee80211_chan2hw(ic, n->ni_chan));
+                    memcpy(join.bssid, n->ni_bssid, 6);
+                }
+                break;
+            }
+        }
+    }
     ic->ic_des_esslen = join.ssidLength;
     memcpy(ic->ic_des_essid, join.ssid, sizeof(ic->ic_des_essid));
     memcpy(ic->ic_des_bssid, join.bssid, 6);
