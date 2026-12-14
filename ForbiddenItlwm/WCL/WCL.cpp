@@ -631,6 +631,18 @@ void AirportItlwmSkywalkInterface::publishWCLBeacon(const ieee80211_node *node, 
     const bool sixGHz = IEEE80211_IS_CHAN_6GHZ(node->ni_chan);
     if (sixGHz && !AirportWCL::itlwm6gBit(16))
         return;
+    /*
+     * itlwm_6g bit 256 (experiment): hide the 2.4/5 GHz BSSs of an SSID that also has a 6 GHz BSS, so
+     * macOS has only the 6 GHz candidate and can "join it once" (its policy for 6 GHz networks).
+     */
+    if (!sixGHz && node->ni_esslen && AirportWCL::itlwm6gBit(256) &&
+        !(portAuthorized && IEEE80211_ADDR_EQ(node->ni_bssid, joinBSSID))) {
+        for (ieee80211_node *n = RB_MIN(ieee80211_tree, &ic->ic_tree); n; n = RB_NEXT(ieee80211_tree, &ic->ic_tree, n)) {
+            if (n->ni_chan && n->ni_chan != IEEE80211_CHAN_ANYC && IEEE80211_IS_CHAN_6GHZ(n->ni_chan) &&
+                n->ni_esslen == node->ni_esslen && !memcmp(n->ni_essid, node->ni_essid, node->ni_esslen))
+                return;
+        }
+    }
     unsigned channel = sixGHz ? ieee80211_chan2hw(ic, node->ni_chan) : ieee80211_chan2ieee(ic, node->ni_chan);
     if (!channel || channel > (sixGHz ? 233U : 196U))
         return;
