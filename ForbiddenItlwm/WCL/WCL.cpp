@@ -633,10 +633,11 @@ void AirportItlwmSkywalkInterface::publishWCLBeacon(const ieee80211_node *node, 
     if (sixGHz && !AirportWCL::itlwm6gBit(16))
         return;
     /*
-     * itlwm_6g bit 256 (experiment): hide the 2.4/5 GHz BSSs of an SSID that also has a 6 GHz BSS, so
-     * macOS has only the 6 GHz candidate and can "join it once" (its policy for 6 GHz networks).
+     * itlwm_6g bit 512 (experiment, off by default): hide the 2.4/5 GHz BSSs of an SSID that also has a 6 GHz
+     * BSS. With it macOS shows "Limited Compatibility: separate network name for 6 GHz", since it then sees
+     * the SSID on 6 GHz only. Join steering (bit 256) does not need it.
      */
-    if (!sixGHz && node->ni_esslen && AirportWCL::itlwm6gBit(256) &&
+    if (!sixGHz && node->ni_esslen && AirportWCL::itlwm6gBit(512) &&
         !(portAuthorized && IEEE80211_ADDR_EQ(node->ni_bssid, joinBSSID))) {
         for (ieee80211_node *n = RB_MIN(ieee80211_tree, &ic->ic_tree); n; n = RB_NEXT(ieee80211_tree, &ic->ic_tree, n)) {
             if (n->ni_chan && n->ni_chan != IEEE80211_CHAN_ANYC && IEEE80211_IS_CHAN_6GHZ(n->ni_chan) &&
