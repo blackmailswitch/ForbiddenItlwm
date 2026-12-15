@@ -801,6 +801,7 @@ u_int	ieee80211_chan2ieee(struct ieee80211com *,
 u_int	ieee80211_ieee2mhz(u_int, u_int);
 u_int	ieee80211_chan2hw(struct ieee80211com *,
 	    const struct ieee80211_channel *);
+extern char itlTxStats[200];	/* link journal published as ItlwmTxStats */
 extern int ieee80211_6g_ba;	/* itlwm_6g bit 2048: treat 6 GHz HE nodes as block-ack capable (experiment, off by default) */
 extern int ieee80211_6ghz_expose;	/* macOS sees 6 GHz BSSs: honour its BSS choice */
 struct itl6g_last_bss { int valid; u_int8_t bssid[6]; u_int8_t ssid[33]; u_int8_t ssidlen; u_int16_t chan; u_int8_t rssi; u_int32_t ms; };

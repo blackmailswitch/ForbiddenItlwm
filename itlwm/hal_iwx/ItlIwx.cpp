@@ -13879,6 +13879,8 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
     awdlRxMacMaskValid = false;
 }
 
+static uint32_t itlTlcCount, itlTlcRate, itlTlcVer;   // TLC rate notifications (see iwx_rs_update)
+
 void ItlIwx::
 iwx_rx_tx_cmd_single(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
                      struct iwx_tx_data *txd)
@@ -13890,6 +13892,17 @@ iwx_rx_tx_cmd_single(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
     int txfail;
     
     KASSERT(tx_resp->frame_count == 1, "tx_resp->frame_count == 1");
+    {
+        // Link journal (ItlwmTxStats): totals of single-frame TX completions and the last rate the firmware used.
+        static uint32_t done, bad, retries;
+        ++done;
+        if (status != IWX_TX_STATUS_SUCCESS)
+            ++bad;
+        retries += tx_resp->failure_frame;
+        if ((done & 31) == 0)
+            snprintf(itlTxStats, sizeof(itlTxStats), "tx=%u fail=%u retr=%u rate=%08x tlc=%u tlcrate=%08x tlcver=%u",
+                     done, bad, retries, le32toh(tx_resp->initial_rate), itlTlcCount, itlTlcRate, itlTlcVer);
+    }
     
     const bool coexFrame = awdlCoexQueueMatches(sc, tx_resp->tx_queue) ||
         awdlCoexOrphanMatches(sc, tx_resp->tx_queue) ||
@@ -19382,6 +19395,9 @@ iwx_rs_update(struct iwx_softc *sc, struct iwx_tlc_update_notif *notif)
                                  rate_n_flags);
     }
     XYLog("%s new rate: %s\n", __FUNCTION__, pretty_rate);
+    ++itlTlcCount;
+    itlTlcRate = rate_n_flags;
+    itlTlcVer = notifver;
     format = rate_n_flags & IWX_RATE_MCS_MOD_TYPE_MSK;
     ni->ni_he_txrate_kbps = iwx_he_rate_kbps(rate_n_flags);
     ni->ni_he_tx_nss = format == IWX_RATE_MCS_HE_MSK ?
