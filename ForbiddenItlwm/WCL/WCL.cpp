@@ -20,7 +20,6 @@
 extern "C" char itl6gCandBuf[400];
 extern "C" char itlHeWhy[240];
 extern "C" char itlPassBuf[480];
-extern "C" char itlTxStats[200];
 
 /*
  * ieee80211_setmode() rebuilds ic_chan_active for the mode of the BSS being joined, so joining a 2.4 GHz BSS
