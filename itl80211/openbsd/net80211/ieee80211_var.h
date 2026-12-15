@@ -803,7 +803,20 @@ u_int	ieee80211_chan2hw(struct ieee80211com *,
 	    const struct ieee80211_channel *);
 extern int ieee80211_6ghz_expose;	/* macOS sees 6 GHz BSSs: honour its BSS choice */
 struct itl6g_last_bss { int valid; u_int8_t bssid[6]; u_int8_t ssid[33]; u_int8_t ssidlen; u_int16_t chan; u_int8_t rssi; u_int32_t ms; };
-extern struct itl6g_last_bss itl6gLast;	/* last 6 GHz BSS heard (experiment, itlwm_6g bit 256) */
+extern struct itl6g_last_bss itl6gLast;
+
+/*
+ * Block ack and A-MSDU need an "HT-like" peer. A 6 GHz BSS has no HT elements (HE is mandatory there), so
+ * its node never gets IEEE80211_NODE_HT: without this the AP's ADDBA requests were dropped as "from non-HT STA",
+ * we never started a TX aggregation and A-MSDU frames were not decapsulated.
+ */
+static inline int
+ieee80211_node_ba_capable(const struct ieee80211_node *ni)
+{
+	return (ni->ni_flags & IEEE80211_NODE_HT) ||
+	    ((ni->ni_flags & IEEE80211_NODE_HE) && ni->ni_chan &&
+	    ni->ni_chan != IEEE80211_CHAN_ANYC && IEEE80211_IS_CHAN_6GHZ(ni->ni_chan));
+}	/* last 6 GHz BSS heard (experiment, itlwm_6g bit 256) */
 extern int ieee80211_6ghz_join;	/* allow association on 6 GHz (test) */
 int	ieee80211_min_basic_rate(struct ieee80211com *);
 int	ieee80211_max_basic_rate(struct ieee80211com *);
