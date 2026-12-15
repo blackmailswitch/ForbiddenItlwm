@@ -512,6 +512,10 @@ private:
     unsigned wclScanResultCount = 0;
     IOTimerEventSource *joinTimer;
     uint8_t joinBSSID[6];
+    /* itlwm_6g bit 256: the join was steered to a 6 GHz BSS; steerOrig is the BSSID macOS asked for (fallback) */
+    bool steerActive = false;
+    uint8_t steerOrig[6] = {};
+    bool wclSteerFallback();
     bool scanPending;
     bool scanCompleted;
     bool scanSkipCompletion;

@@ -18,7 +18,7 @@
 #include <WCLScanDiag.hpp>
 
 extern "C" char itl6gCandBuf[400];
-extern "C" char itlHeWhy[200];
+extern "C" char itlHeWhy[240];
 extern "C" char itlPassBuf[480];
 
 /*
@@ -975,33 +975,39 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
         }
     }
     /*
-     * itlwm_6g bit 256 (experiment): macOS pins the BSSID it cached from an earlier 2.4/5 GHz scan. If the SSID
-     * has a 6 GHz BSS, join that one instead.
+     * itlwm_6g bit 256: steer a WPA3 join to the 6 GHz BSS of the same SSID. macOS never chooses a 6 GHz BSS by
+     * itself, it pins the 2.4/5 GHz BSSID it knows. Steer only when the BSS is recent (heard in the last two
+     * minutes) and its signal passes the same minimum as for 5 GHz; 6 GHz networks are WPA3, so only a SAE join
+     * qualifies. If the steered join fails or takes more than five seconds, wclSteerFallback() joins the BSSID
+     * macOS asked for.
      */
-    if (AirportWCL::itlwm6gBit(256) && join.ssidLength) {
+    steerActive = false;
+    if (AirportWCL::itlwm6gBit(256) && sae && join.ssidLength) {
+        const uint8_t minRssi = ic->ic_max_rssi ? uint8_t(IEEE80211_RSSI_THRES_RATIO_5GHZ) :
+            uint8_t(IEEE80211_RSSI_THRES_5GHZ);
+        const uint8_t *target = nullptr;
+        uint8_t targetChan = 0, targetRssi = 0;
         for (ieee80211_node *n = RB_MIN(ieee80211_tree, &ic->ic_tree); n; n = RB_NEXT(ieee80211_tree, &ic->ic_tree, n)) {
             if (!n->ni_fails && n->ni_chan && n->ni_chan != IEEE80211_CHAN_ANYC && IEEE80211_IS_CHAN_6GHZ(n->ni_chan) &&
-                n->ni_esslen == join.ssidLength && !memcmp(n->ni_essid, join.ssid, join.ssidLength)) {
-                if (!IEEE80211_ADDR_EQ(n->ni_bssid, join.bssid)) {
-                    itlWCLTrace('6', n->ni_bssid[5], join.bssid[5], ieee80211_chan2hw(ic, n->ni_chan));
-                    memcpy(join.bssid, n->ni_bssid, 6);
-                }
-                break;
+                n->ni_esslen == join.ssidLength && !memcmp(n->ni_essid, join.ssid, join.ssidLength) &&
+                (*ic->ic_node_checkrssi)(ic, n) && (!target || n->ni_rssi > targetRssi)) {
+                target = n->ni_bssid;
+                targetChan = uint8_t(ieee80211_chan2hw(ic, n->ni_chan));
+                targetRssi = n->ni_rssi;
             }
         }
-        if (itl6gLast.valid && itl6gLast.ssidlen == join.ssidLength &&
+        if (!target && itl6gLast.valid && itl6gLast.ssidlen == join.ssidLength &&
             !memcmp(itl6gLast.ssid, join.ssid, join.ssidLength) &&
-            !IEEE80211_ADDR_EQ(itl6gLast.bssid, join.bssid)) {
-            /* the node tree no longer holds the 6 GHz BSS: use the remembered one; the join scan finds it */
-            bool inTree = false;
-            for (ieee80211_node *n = RB_MIN(ieee80211_tree, &ic->ic_tree); n; n = RB_NEXT(ieee80211_tree, &ic->ic_tree, n))
-                if (IEEE80211_ADDR_EQ(n->ni_bssid, join.bssid) && n->ni_chan && n->ni_chan != IEEE80211_CHAN_ANYC &&
-                    IEEE80211_IS_CHAN_6GHZ(n->ni_chan))
-                    inTree = true;
-            if (!inTree) {
-                itlWCLTrace('7', itl6gLast.bssid[5], join.bssid[5], itl6gLast.chan);
-                memcpy(join.bssid, itl6gLast.bssid, 6);
-            }
+            wclUptimeMs() - itl6gLast.ms <= 120000 && itl6gLast.rssi >= minRssi) {
+            target = itl6gLast.bssid;
+            targetChan = uint8_t(itl6gLast.chan);
+            targetRssi = itl6gLast.rssi;
+        }
+        if (target && !IEEE80211_ADDR_EQ(target, join.bssid)) {
+            memcpy(steerOrig, join.bssid, 6);
+            itlWCLTrace('6', target[5], join.bssid[5], targetChan);
+            memcpy(join.bssid, target, 6);
+            steerActive = true;
         }
     }
     ic->ic_des_esslen = join.ssidLength;
@@ -1021,7 +1027,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     wclAssociatedBeacons = 0;
     bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
     disassocIsVoluntary = false;
-    joinTimer->setTimeoutMS(30000);
+    joinTimer->setTimeoutMS(steerActive ? 5000 : 30000);
     if (ic->ic_state != IEEE80211_S_SCAN && ic->ic_newstate(ic, IEEE80211_S_SCAN, -1)) {
         joinPending = false;
         joinTimer->cancelTimeout();
@@ -1051,10 +1057,35 @@ void AirportItlwmSkywalkInterface::resumeWCLJoin()
     }
 }
 
+// itlwm_6g bit 256: the steered 6 GHz join failed or timed out. Join the BSSID macOS asked for instead, with the
+// authentication already set up; macOS sees only the outcome of that join.
+bool AirportItlwmSkywalkInterface::wclSteerFallback()
+{
+    if (!steerActive || !joinPending || wclStopping)
+        return false;
+    steerActive = false;
+    ieee80211com *ic = fHalService->get80211Controller();
+    itlWCLTrace('F', steerOrig[5], ic->ic_assoc_status, ic->ic_state);
+    memcpy(joinBSSID, steerOrig, 6);
+    memcpy(ic->ic_des_bssid, steerOrig, 6);
+    wclBssValid = false;
+    assocNotified = firstBeaconNotified = portAuthorized = false;
+    wclFirstBeaconHeld = false;
+    wclAssociatedBeacons = 0;
+    bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
+    ic->ic_wcl_join_requested = true;
+    joinTimer->setTimeoutMS(30000);
+    if (ic->ic_state != IEEE80211_S_SCAN)
+        ic->ic_newstate(ic, IEEE80211_S_SCAN, -1);
+    return true;
+}
+
 void AirportItlwmSkywalkInterface::finishWCLJoin(uint16_t status, uint16_t reason, IOReturn driverStatus)
 {
     if (!joinPending)
         return;
+    if (!status)
+        steerActive = false;
     AirportWCL::ConnectionEvent event = {};
     event.status = status;
     event.reason = reason;
@@ -1080,6 +1111,8 @@ void AirportItlwmSkywalkInterface::wclJoinTimeout(OSObject *owner, IOTimerEventS
 {
     auto self = OSDynamicCast(AirportItlwmSkywalkInterface, owner);
     if (self && !self->wclStopping) {
+        if (self->wclSteerFallback())
+            return;
         self->finishWCLJoin(1, 1004, kIOReturnTimeout);
         self->leaveWCLNetwork();
     }
@@ -1088,6 +1121,7 @@ void AirportItlwmSkywalkInterface::wclJoinTimeout(OSObject *owner, IOTimerEventS
 IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork()
 {
     ieee80211com *ic = fHalService->get80211Controller();
+    steerActive = false;
     portAuthorized = false;
     updateWCLLinkQuality(true);
     joinPending = false;
@@ -1377,6 +1411,20 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                 (portAuthorized && IEEE80211_ADDR_EQ(beacon->node->ni_bssid, joinBSSID))) {
                 if (scanPending)
                     ++wclScanStats.beaconsWhilePending;
+                {
+                    /* remember the last 6 GHz BSS heard (join steering, itlwm_6g bit 256) */
+                    const ieee80211_node *n6 = beacon->node;
+                    if (n6 && n6->ni_chan && n6->ni_chan != IEEE80211_CHAN_ANYC && IEEE80211_IS_CHAN_6GHZ(n6->ni_chan) &&
+                        n6->ni_esslen && n6->ni_esslen <= 32) {
+                        memcpy(itl6gLast.bssid, n6->ni_bssid, 6);
+                        memcpy(itl6gLast.ssid, n6->ni_essid, n6->ni_esslen);
+                        itl6gLast.ssidlen = uint8_t(n6->ni_esslen);
+                        itl6gLast.chan = uint16_t(ieee80211_chan2hw(ic, n6->ni_chan));
+                        itl6gLast.rssi = n6->ni_rssi;
+                        itl6gLast.ms = wclUptimeMs();
+                        itl6gLast.valid = 1;
+                    }
+                }
                 publishWCLBeacon(beacon->node, beacon->ies, beacon->length);
             }
             // A join request does not always name the BSSID of the network it
@@ -1449,6 +1497,8 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
             }
             break;
         case IEEE80211_EVT_STA_ASSOC_DONE:
+            if (joinPending && !assocNotified && ic->ic_assoc_status && wclSteerFallback())
+                break;
             if (joinPending && !assocNotified) {
                 AirportWCL::AssociationEvent event = {};
                 event.status = ic->ic_assoc_status;
@@ -1461,6 +1511,8 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
             }
             break;
         case IEEE80211_EVT_STA_DEAUTH: {
+            if (joinPending && !portAuthorized && wclSteerFallback())
+                break;
             portAuthorized = false;
             updateWCLLinkQuality(true);
             AirportWCL::DeauthEvent event = {};

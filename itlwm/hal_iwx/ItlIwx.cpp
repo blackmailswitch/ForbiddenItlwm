@@ -5257,11 +5257,16 @@ uint32_t *channel_profile_v4, int nchan_profile)
             if (!(f & IWX_NVM_CHANNEL_VALID)) {
                 c6->ic_freq = 0;
                 c6->ic_flags = 0;
+                clrbit(ic->ic_6ghz_bw80, idx6 - IEEE80211_6GHZ_CHAN_BASE);
                 clrbit(ic->ic_chan_avail, idx6);
                 clrbit(ic->ic_chan_active, idx6);
                 continue;
             }
             c6->ic_flags = IEEE80211_CHAN_6GHZ | IEEE80211_CHAN_OFDM;
+            if (f & IWX_NVM_CHANNEL_80MHZ)
+                setbit(ic->ic_6ghz_bw80, idx6 - IEEE80211_6GHZ_CHAN_BASE);
+            else
+                clrbit(ic->ic_6ghz_bw80, idx6 - IEEE80211_6GHZ_CHAN_BASE);
             if (!(f & IWX_NVM_CHANNEL_ACTIVE))
                 c6->ic_flags |= IEEE80211_CHAN_PASSIVE;
             c6->ic_freq = ieee80211_ieee2mhz(iwx_nvm_channels_6ghz[i],

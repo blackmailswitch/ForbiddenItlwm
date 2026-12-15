@@ -539,6 +539,7 @@ struct ieee80211com {
 	u_int8_t		ic_des_essid[IEEE80211_NWID_LEN];
 	struct ieee80211_channel *ic_des_chan;	/* desired channel */
 	u_int8_t		ic_des_bssid[IEEE80211_ADDR_LEN];
+	u_int8_t		ic_6ghz_bw80[16];	/* bit per 6 GHz channel (idx-182): regulatory allows 80 MHz */
 #ifdef USE_APPLE_SUPPLICANT
 	u_int8_t		ic_rsn_ie_override[257];
 #endif
@@ -801,7 +802,7 @@ u_int	ieee80211_ieee2mhz(u_int, u_int);
 u_int	ieee80211_chan2hw(struct ieee80211com *,
 	    const struct ieee80211_channel *);
 extern int ieee80211_6ghz_expose;	/* macOS sees 6 GHz BSSs: honour its BSS choice */
-struct itl6g_last_bss { int valid; u_int8_t bssid[6]; u_int8_t ssid[33]; u_int8_t ssidlen; u_int16_t chan; };
+struct itl6g_last_bss { int valid; u_int8_t bssid[6]; u_int8_t ssid[33]; u_int8_t ssidlen; u_int16_t chan; u_int8_t rssi; u_int32_t ms; };
 extern struct itl6g_last_bss itl6gLast;	/* last 6 GHz BSS heard (experiment, itlwm_6g bit 256) */
 extern int ieee80211_6ghz_join;	/* allow association on 6 GHz (test) */
 int	ieee80211_min_basic_rate(struct ieee80211com *);

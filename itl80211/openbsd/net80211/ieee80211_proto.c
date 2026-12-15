@@ -933,7 +933,7 @@ ieee80211_vht_negotiate(struct ieee80211com *ic, struct ieee80211_node *ni)
 }
 
 int itlHeFail;
-char itlHeWhy[200];
+char itlHeWhy[240];
 
 int
 ieee80211_he_supported(struct ieee80211com *ic, struct ieee80211_node *ni)
@@ -974,6 +974,46 @@ ieee80211_he_supported(struct ieee80211com *ic, struct ieee80211_node *ni)
     return 1;
 }
 
+/*
+ * Channel width of a 6 GHz BSS from the HE operation element's 6 GHz Operation Information (a 6 GHz BSS has no HT
+ * or VHT elements). Returns 20, 40 or 80 and the centre channel number in *ccf; 160 MHz BSSs are used at the 80 MHz
+ * half that holds the primary channel (CCFS0). The primary channel must be one of the sub-channels, and every
+ * sub-channel must be one the regulatory domain provides.
+ */
+static int
+ieee80211_he6_width(struct ieee80211com *ic, struct ieee80211_node *ni, int *ccf)
+{
+    uint32_t params = ni->ni_he_oper_params;
+    if (!(params & IEEE80211_HE_OPERATION_6GHZ_OP_INFO))
+        return 20;
+    unsigned off = ((params & IEEE80211_HE_OPERATION_VHT_OPER_INFO) ? 3 : 0) +
+        ((params & IEEE80211_HE_OPERATION_CO_HOSTED_BSS) ? 1 : 0);
+    if (off + sizeof(struct ieee80211_he_6ghz_oper) > sizeof(ni->ni_he_optional))
+        return 20;
+    const struct ieee80211_he_6ghz_oper *o =
+        (const struct ieee80211_he_6ghz_oper *)(ni->ni_he_optional + off);
+    int pri = (int)ieee80211_chan2hw(ic, ni->ni_chan);
+    unsigned cw = o->control & IEEE80211_HE_6GHZ_OPER_CTRL_CHANWIDTH;
+    int width = cw >= IEEE80211_HE_6GHZ_OPER_CTRL_CHANWIDTH_80MHZ ? 80 :
+        cw == IEEE80211_HE_6GHZ_OPER_CTRL_CHANWIDTH_40MHZ ? 40 : 20;
+    if (width == 20)
+        return 20;
+    int n = width / 20, center = o->ccfs0, first = center - (n - 1) * 2;
+    int has_primary = 0;
+    for (int i = 0; i < n; i++) {
+        int ch = first + 4 * i;
+        if (ch < 1 || ch > 233 || ic->ic_channels[IEEE80211_6GHZ_IDX(ch)].ic_freq == 0 ||
+            (width >= 80 && !isset(ic->ic_6ghz_bw80, IEEE80211_6GHZ_IDX(ch) - IEEE80211_6GHZ_CHAN_BASE)))
+            return 20;
+        if (ch == pri)
+            has_primary = 1;
+    }
+    if (!has_primary)
+        return 20;
+    *ccf = center;
+    return width;
+}
+
 void
 ieee80211_he_negotiate(struct ieee80211com *ic, struct ieee80211_node *ni)
 {
@@ -1003,6 +1043,13 @@ ieee80211_he_negotiate(struct ieee80211com *ic, struct ieee80211_node *ni)
         le16toh(ni->ni_he_mcs_nss_supp.tx_mcs_80));
     /* Start conservatively if the selected width has no common HE rates. */
     uint8_t widths = ic->ic_he_cap_elem.phy_cap_info[0] & ni->ni_he_cap_elem.phy_cap_info[0];
+    if (six) {
+        int ccf = 0;
+        int w6 = ieee80211_he6_width(ic, ni, &ccf);
+        ni->ni_chw = w6 == 80 ? IEEE80211_CHAN_WIDTH_80 : w6 == 40 ? IEEE80211_CHAN_WIDTH_40 : IEEE80211_CHAN_WIDTH_20;
+        ni->ni_chan->ic_center_freq1 = w6 > 20 ? (u_int16_t)(5950 + 5 * ccf) : ni->ni_chan->ic_freq;
+        ni->ni_chan->ic_center_freq2 = 0;
+    }
     bool width_ok = ni->ni_chw == IEEE80211_CHAN_WIDTH_20;
     if (ni->ni_chw == IEEE80211_CHAN_WIDTH_40)
         width_ok = widths & (IEEE80211_IS_CHAN_2GHZ(ni->ni_chan) ?
@@ -1022,6 +1069,12 @@ ieee80211_he_negotiate(struct ieee80211com *ic, struct ieee80211_node *ni)
         ni->ni_chw = IEEE80211_CHAN_WIDTH_20;
         ni->ni_chan->ic_center_freq1 = ni->ni_chan->ic_freq;
         ni->ni_chan->ic_center_freq2 = 0;
+    }
+    {
+        size_t l = strlen(itlHeWhy);
+        if (l + 40 < sizeof(itlHeWhy))
+            snprintf(itlHeWhy + l, sizeof(itlHeWhy) - l, " chw%d cf%u", (int)ni->ni_chw,
+                     (unsigned)ni->ni_chan->ic_center_freq1);
     }
     ni->ni_flags |= IEEE80211_NODE_HE;
     XYLog("HE negotiated: width=%s tx80=%04x rx80=%04x color=%u\n",

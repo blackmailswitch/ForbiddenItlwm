@@ -2034,14 +2034,6 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
         is_new = 0;
     
     ni->ni_chan = &ic->ic_channels[chan];
-    if (IEEE80211_IS_CHAN_6GHZ(ni->ni_chan) && ssid[1] <= IEEE80211_NWID_LEN) {
-        /* last 6 GHz BSS seen; survives the node tree being cleaned by a 2.4 GHz-only scan */
-        memcpy(itl6gLast.bssid, wh->i_addr2, 6);
-        memcpy(itl6gLast.ssid, ssid + 2, ssid[1]);
-        itl6gLast.ssidlen = ssid[1];
-        itl6gLast.chan = chan;
-        itl6gLast.valid = 1;
-    }
     if (is_new && IEEE80211_IS_CHAN_6GHZ(ni->ni_chan))
         XYLog("6GHz node: %s ch=%u (idx %u) freq=%u ssid='%.*s'\n",
               ether_sprintf((u_int8_t *)wh->i_addr2),
