@@ -39,7 +39,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          kext=$(find "build/${{ matrix.target }}" -maxdepth 2 -name 'ForbiddenItlwm.kext' | head -1)
+          kext=$(find "build/${{ matrix.target }}" -maxdepth 2 -name 'AirportItlwm.kext' | head -1)
           test -n "$kext"
           # Only the folder name changes; the bundle id and executable stay as built.
           mkdir -p package
