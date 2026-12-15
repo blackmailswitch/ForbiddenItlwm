@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build ForbiddenItlwm.kext with the Command Line Tools, for one macOS version per build.
+"""Build AirportItlwm.kext with the Command Line Tools, for one macOS version per build.
 
 --target tahoe    macOS 26.7.x (default)
 --target sequoia  macOS 15.8.x
@@ -9,15 +9,15 @@ Each target is a separate kext; never load one on the other macOS version."""
 import argparse,concurrent.futures,hashlib,os,plistlib,re,subprocess,sys
 from pathlib import Path
 R=Path(__file__).resolve().parents[1]
-NAME='ForbiddenItlwm';ID='org.forbiddenitlwm.ForbiddenItlwm';VER='0.7.0'
+NAME='AirportItlwm';ID='org.itlwm.AirportItlwm';VER='0.8.0'
 # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
 TARGETS={
-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.3',skip=('macOS15','macOS14')),
-    'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.7.0-beta.3-sequoia',skip=('macOS15','macOS26','macOS14')),
+    'tahoe':dict(io80211='__MAC_26_0',marker='airportItlwm-0.8.0-beta.3',skip=('macOS15','macOS14')),
+    'sequoia':dict(io80211='__MAC_15_2',marker='airportItlwm-0.8.0-beta.3-sequoia',skip=('macOS15','macOS26','macOS14')),
     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
-    'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.7.0-beta.3-sonoma',skip=('macOS15','macOS26','macOS14'),wcl=False),
+    'sonoma':dict(io80211='__MAC_14_4',marker='airportItlwm-0.8.0-beta.3-sonoma',skip=('macOS15','macOS26','macOS14'),wcl=False),
 }
-# Warnings for ForbiddenItlwm/ sources. The disabled ones only fire in Apple's private headers.
+# Warnings for AirportItlwm/ sources. The disabled ones only fire in Apple's private headers.
 PROJECT_WARNINGS=['-Wall','-Wextra','-Wsign-compare','-Wuninitialized','-Wsometimes-uninitialized','-Werror=sign-compare','-Werror=uninitialized','-Werror=sometimes-uninitialized',
     '-Wno-unused-parameter','-Wno-inconsistent-missing-override','-Wno-invalid-offsetof','-Wno-missing-field-initializers','-Wno-c99-designator',
     '-Wno-gnu-variable-sized-type-not-at-end','-Wno-mismatched-tags','-Wno-macro-redefined','-Wno-unused-function','-Wno-shadow','-Wno-ignored-qualifiers',
@@ -50,7 +50,7 @@ __attribute__((visibility("hidden"))) int _kext_apple_cc=__APPLE_CC__;
 }}
 ''')
     base=['xcrun','clang','-arch','x86_64','-O1','-g0','-mmacosx-version-min=10.15','-mkernel','-nostdinc','-fno-builtin','-fno-common','-DKERNEL','-DKERNEL_PRIVATE','-DDRIVER_PRIVATE','-DAPPLE','-DNeXT',
-      '-D__IO80211_TARGET='+T['io80211'],*(['-DAIRPORT_WCL','-DAIRPORT_VTD'] if T.get('wcl',True) else []),'-DAIRPORT','-D__PRIVATE_SPI__','-DIO80211FAMILY_V2','-DIEEE80211_STA_ONLY','-DITLWM_VERSION="2.4.1"','-DGIT_COMMIT="_forbidden"',
+      '-D__IO80211_TARGET='+T['io80211'],*(['-DAIRPORT_WCL','-DAIRPORT_VTD'] if T.get('wcl',True) else []),'-DAIRPORT','-D__PRIVATE_SPI__','-DIO80211FAMILY_V2','-DIEEE80211_STA_ONLY','-DITLWM_VERSION="2.4.1"','-DGIT_COMMIT=""',
       '-DITL_FORBIDDEN_BUILD="'+T['marker']+'"','-ftrivial-auto-var-init=zero','-fstack-protector-strong','-w','-include',str(R/'itlwm/PrivateSPI.pch'),'-I'+str(sdk/'Headers')]
     for d in ('itl80211/openbsd','itl80211','include'):base+=['-isystem',str(R/d)]
     for d in dirs:base+=['-iquote',str(d)]
