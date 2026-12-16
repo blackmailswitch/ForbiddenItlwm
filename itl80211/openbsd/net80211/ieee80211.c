@@ -327,6 +327,23 @@ int ieee80211_6g_ba = 0;
 char itlTxStats[200];
 char itlRxStats[240];
 char itlBaStats[200];
+char itlBaEv[200];
+/* Ring of the last Block Ack events (published as ItlwmBaEv): letter, TID, extra. */
+void
+itlBaEvent(char c, int tid, int extra)
+{
+	char tmp[16];
+	int n = snprintf(tmp, sizeof(tmp), "%c%d.%d ", c, tid, extra);
+	size_t len = strlen(itlBaEv);
+	if (n <= 0)
+		return;
+	if (len + n >= sizeof(itlBaEv)) {
+		size_t drop = len + n - sizeof(itlBaEv) + 1;
+		memmove(itlBaEv, itlBaEv + drop, len - drop + 1);
+		len -= drop;
+	}
+	memcpy(itlBaEv + len, tmp, n + 1);
+}
 struct itl6g_last_bss itl6gLast;
 
 /*

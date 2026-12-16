@@ -803,6 +803,8 @@ u_int	ieee80211_chan2hw(struct ieee80211com *,
 	    const struct ieee80211_channel *);
 extern char itlTxStats[200];
 extern char itlRxStats[240];	/* RX drop counters published as ItlwmRxStats */
+extern char itlBaEv[200];
+void itlBaEvent(char c, int tid, int extra);
 extern char itlBaStats[200];	/* TX aggregation journal published as ItlwmBaStats */
 extern int ieee80211_6g_ba;	/* itlwm_6g bit 2048: treat 6 GHz HE nodes as block-ack capable (experiment, off by default) */
 extern int ieee80211_6ghz_expose;	/* macOS sees 6 GHz BSSs: honour its BSS choice */

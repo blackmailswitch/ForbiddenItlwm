@@ -1244,6 +1244,7 @@ ieee80211_delba_request(struct ieee80211com *ic, struct ieee80211_node *ni,
     u_int16_t reason, u_int8_t dir, u_int8_t tid)
 {
 	/* MLME-DELBA.request */
+	itlBaEvent('d', tid, dir * 1000 + reason);
 
 	if (reason) {
 		/* transmit a DELBA frame */

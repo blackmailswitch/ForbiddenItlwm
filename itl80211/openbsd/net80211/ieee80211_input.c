@@ -883,6 +883,8 @@ ieee80211_input_ba(struct ieee80211com *ic, mbuf_t m,
     }
     if (ba->ba_buf == NULL) {
         XYLog("SEVERE !!!! %s %d ba->ba_buf == NULL\n", __FUNCTION__, __LINE__);
+        if (ic->ic_stats.is_ht_rx_ba_no_buf < 4)
+            itlBaEvent('N', tid, ba->ba_state);
         ifp->netStat->inputErrors++;
         ic->ic_stats.is_ht_rx_ba_no_buf++;
         mbuf_freem(m);
@@ -3343,6 +3345,7 @@ ieee80211_addba_req_accept(struct ieee80211com *ic, struct ieee80211_node *ni,
     struct ieee80211_rx_ba *ba = &ni->ni_rx_ba[tid];
     
     ba->ba_state = IEEE80211_BA_AGREED;
+    itlBaEvent('A', tid, ba->ba_buf != NULL);
     ic->ic_stats.is_ht_rx_ba_agreements++;
     /* start Block Ack inactivity timer */
     if (ba->ba_timeout_val != 0)
@@ -3363,6 +3366,7 @@ ieee80211_addba_req_refuse(struct ieee80211com *ic, struct ieee80211_node *ni,
     free(ba->ba_buf);
     ba->ba_buf = NULL;
     ba->ba_state = IEEE80211_BA_INIT;
+    itlBaEvent('R', tid, 0);
     
     /* MLME-ADDBA.response */
     IEEE80211_SEND_ACTION(ic, ni, IEEE80211_CATEG_BA,
@@ -3516,6 +3520,7 @@ ieee80211_recv_delba(struct ieee80211com *ic, mbuf_t m,
     
     XYLog("received DELBA from %s, TID %d, reason %d\n",
              ether_sprintf(ni->ni_macaddr), tid, reason);
+    itlBaEvent('D', tid, (params & IEEE80211_DELBA_INITIATOR) ? 1000 + reason : reason);
     
     if (params & IEEE80211_DELBA_INITIATOR) {
         /* MLME-DELBA.indication(Originator) */
