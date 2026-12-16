@@ -13902,6 +13902,17 @@ iwx_rx_tx_cmd_single(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
         if ((done & 31) == 0)
             snprintf(itlTxStats, sizeof(itlTxStats), "tx=%u fail=%u retr=%u rate=%08x tlc=%u tlcrate=%08x tlcver=%u",
                      done, bad, retries, le32toh(tx_resp->initial_rate), itlTlcCount, itlTlcRate, itlTlcVer);
+        if ((done & 31) == 0) {
+            const struct ieee80211_stats &st = ic->ic_stats;
+            snprintf(itlRxStats, sizeof(itlRxStats),
+                     "dup=%u decap=%u wbss=%u unauth=%u nodealloc=%u badchan=%u chmis=%u short=%u mcecho=%u "
+                     "ccmpRep=%u ccmpErr=%u hwNot=%u hwMic=%u decapF=%u baAgr=%u/%u baLost=%u baNoBuf=%u baDup=%u baMiss=%u",
+                     st.is_rx_dup, st.is_rx_decap, st.is_rx_wrongbss, st.is_rx_unauth, st.is_rx_nodealloc,
+                     st.is_rx_badchan, st.is_rx_chanmismatch, st.is_rx_tooshort, st.is_rx_mcastecho,
+                     st.is_ccmp_replays, st.is_ccmp_dec_errs, st.is_ccmp_hw_notccm, st.is_ccmp_hw_micfail,
+                     st.is_ccmp_decap_fail, st.is_ht_rx_ba_agreements, st.is_ht_tx_ba_agreements,
+                     st.is_ht_rx_ba_frame_lost, st.is_ht_rx_ba_no_buf, st.is_ht_rx_ba_dup, st.is_ht_rx_ba_winmiss);
+        }
     }
     
     const bool coexFrame = awdlCoexQueueMatches(sc, tx_resp->tx_queue) ||
