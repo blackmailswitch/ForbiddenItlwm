@@ -1010,6 +1010,21 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
             memcpy(join.bssid, target, 6);
             steerActive = true;
         }
+        else if (!target) {
+            // Why no steering: id = nodes of the tree on 6 GHz (any SSID), a = cached 6 GHz BSS state
+            // (0 none, 1 other SSID, 2 stale, 3 weak), b = its age in seconds (capped) .
+            unsigned n6 = 0, ageSec = 255, why = 0;
+            for (ieee80211_node *n = RB_MIN(ieee80211_tree, &ic->ic_tree); n; n = RB_NEXT(ieee80211_tree, &ic->ic_tree, n))
+                if (n->ni_chan && n->ni_chan != IEEE80211_CHAN_ANYC && IEEE80211_IS_CHAN_6GHZ(n->ni_chan))
+                    n6++;
+            if (itl6gLast.valid) {
+                const uint32_t age = wclUptimeMs() - itl6gLast.ms;
+                ageSec = age / 1000 > 255 ? 255 : age / 1000;
+                why = (itl6gLast.ssidlen != join.ssidLength || memcmp(itl6gLast.ssid, join.ssid, join.ssidLength)) ? 1 :
+                      age > 120000 ? 2 : 3;
+            }
+            itlWCLTrace('N', uint8_t(n6), uint8_t(why), uint8_t(ageSec));
+        }
     }
     ic->ic_des_esslen = join.ssidLength;
     memcpy(ic->ic_des_essid, join.ssid, sizeof(ic->ic_des_essid));
