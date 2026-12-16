@@ -326,6 +326,7 @@ int ieee80211_6ghz_expose = 0;
 int ieee80211_6g_ba = 0;
 char itlTxStats[200];
 char itlRxStats[240];
+char itlBaStats[200];
 struct itl6g_last_bss itl6gLast;
 
 /*

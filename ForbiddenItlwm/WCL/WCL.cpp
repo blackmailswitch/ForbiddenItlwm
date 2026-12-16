@@ -1815,6 +1815,7 @@ IOReturn AirportItlwmSkywalkInterface::copyWCLChannels(void *data)
         instance->setProperty("ItlwmHeWhy", itlHeWhy);
         instance->setProperty("ItlwmTxStats", itlTxStats);
         instance->setProperty("ItlwmRxStats", itlRxStats);
+        instance->setProperty("ItlwmBaStats", itlBaStats);
     }
     return info->count ? kIOReturnSuccess : kIOReturnNotReady;
 }

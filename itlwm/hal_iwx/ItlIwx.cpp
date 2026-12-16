@@ -5874,6 +5874,17 @@ iwx_updatedtim(struct ieee80211com *ic)
         that->iwx_add_task(sc, systq, &sc->mac_ctxt_task);
 }
 
+// TX aggregation journal (ItlwmBaStats): what the BA path did on this association.
+static uint32_t itlBaStarts, itlBaAllocQ, itlBaAllocErr, itlBaAggFrames, itlBaNotifs, itlBaTxed, itlBaDone, itlBaRate;
+static uint32_t itlBaPlainFrames, itlBaQueuedLast, itlBaTfdLast;
+static void itlBaUpdate(void)
+{
+    snprintf(itlBaStats, sizeof(itlBaStats),
+             "starts=%u q=%u err=%u aggTx=%u plainTx=%u notif=%u txed=%u done=%u rate=%08x queued=%u tfd=%u",
+             itlBaStarts, itlBaAllocQ, itlBaAllocErr, itlBaAggFrames, itlBaPlainFrames, itlBaNotifs,
+             itlBaTxed, itlBaDone, itlBaRate, itlBaQueuedLast, itlBaTfdLast);
+}
+
 void ItlIwx::
 iwx_ba_task(void *arg)
 {
@@ -5940,10 +5951,15 @@ iwx_ba_task(void *arg)
                 err = -1;
                 goto out;
             }
+            ++itlBaStarts;
             if ((qid = that->iwx_tvqm_alloc_txq(sc, tid, ba->ba_winstart)) < 0) {
+                ++itlBaAllocErr;
+                itlBaUpdate();
                 err = -1;
                 goto out;
             }
+            itlBaAllocQ = qid;
+            itlBaUpdate();
             ring = &sc->txq[qid];
             ba->ba_winstart = IWX_AGG_SSN_TO_TXQ_IDX(ring->cur, ring->ring_count);
             ba->ba_winend = (ba->ba_winstart + ba->ba_winsize - 1) & 0xfff;
@@ -14223,6 +14239,14 @@ iwx_rx_tx_ba_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_r
                 ++awdlCoexBaTxVht80TwoStreamNotifs;
         }
         const int queuedBefore = ring->queued;
+        ++itlBaNotifs;
+        itlBaTxed += le16toh(ba_res->txed);
+        itlBaDone += le16toh(ba_res->done);
+        itlBaRate = le32toh(ba_res->tx_rate);
+        itlBaTfdLast = le16toh(ba_tfd->tfd_index);
+        itlBaQueuedLast = ring->queued;
+        if ((itlBaNotifs & 7) == 1)
+            itlBaUpdate();
         if (awdlBaQueue) {
             ++awdlBaTxNotifs;
             awdlBaTxSentAir += le16toh(ba_res->txed);
@@ -16149,7 +16173,10 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
             sc->sc_tid_data[tid].qid != IWX_INVALID_QUEUE &&
             ba->ba_state == IEEE80211_BA_AGREED) {
             qid = sc->sc_tid_data[tid].qid;
-        }
+            if ((++itlBaAggFrames & 15) == 1)
+                itlBaUpdate();
+        } else if (type == IEEE80211_FC0_TYPE_DATA && !IEEE80211_IS_MULTICAST(wh->i_addr1) && (++itlBaPlainFrames & 15) == 1)
+            itlBaUpdate();
     }
 
     // In every build (audit HL01 / S02): a queue number outside the ring array, or a send during detach.
