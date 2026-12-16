@@ -999,7 +999,8 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
         }
         if (!target && itl6gLast.valid && itl6gLast.ssidlen == join.ssidLength &&
             !memcmp(itl6gLast.ssid, join.ssid, join.ssidLength) &&
-            wclUptimeMs() - itl6gLast.ms <= 120000 && itl6gLast.rssi >= minRssi) {
+            wclUptimeMs() - itl6gLast.ms <= 120000 &&
+            (ic->ic_max_rssi ? (itl6gLast.rssi * 100u) / ic->ic_max_rssi >= minRssi : itl6gLast.rssi >= minRssi)) {
             target = itl6gLast.bssid;
             targetChan = uint8_t(itl6gLast.chan);
             targetRssi = itl6gLast.rssi;
@@ -1024,6 +1025,16 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
                       age > 120000 ? 2 : 3;
             }
             itlWCLTrace('N', uint8_t(n6), uint8_t(why), uint8_t(ageSec));
+            // 'r': cached 6 GHz RSSI, best 6 GHz node of this SSID in the tree: RSSI and its failed-join count
+            unsigned bestRssi = 0, bestFails = 0;
+            for (ieee80211_node *n = RB_MIN(ieee80211_tree, &ic->ic_tree); n; n = RB_NEXT(ieee80211_tree, &ic->ic_tree, n))
+                if (n->ni_chan && n->ni_chan != IEEE80211_CHAN_ANYC && IEEE80211_IS_CHAN_6GHZ(n->ni_chan) &&
+                    n->ni_esslen == join.ssidLength && !memcmp(n->ni_essid, join.ssid, join.ssidLength) &&
+                    n->ni_rssi >= bestRssi) {
+                    bestRssi = n->ni_rssi;
+                    bestFails = n->ni_fails;
+                }
+            itlWCLTrace('r', itl6gLast.valid ? itl6gLast.rssi : 0, bestRssi, bestFails);
         }
     }
     ic->ic_des_esslen = join.ssidLength;
