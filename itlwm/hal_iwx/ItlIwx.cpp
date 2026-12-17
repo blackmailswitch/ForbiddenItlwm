@@ -1096,6 +1096,8 @@ static inline ItlAWDL::PeerSlot *awdlPeerForTxQueueInGen(const struct iwx_softc 
 // Set by setup just before it asks for the queue: TVQM checks them after the firmware's answer, before it
 // adopts a host ring, so a stale answer can't install one.
 static uint32_t awdlReclaimRefused; // Completion boundaries refused by iwx_txq_reclaim_ok.
+static const char *itlBaFailStage = "none";   // ItlwmBaStats: where the last station TVQM allocation stopped
+static int itlBaFailErr, itlBaFailQueue = -1;
 static uint32_t awdlCoexSetupToken;
 static int awdlCoexSetupGen = -1;
 // Covers station creation through queue allocation and any cancellation rollback.
@@ -4910,8 +4912,14 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
     iwx_free_resp(sc, &hcmd);
     if (awdlCoexTx && stationId == IWX_MONITOR_STA_ID)
         awdlCoexQueueStage = "ok";
+    if (stationId == IWX_STATION_ID)
+        itlBaFailQueue = fwqid;
     return fwqid;
 fail:
+    if (stationId == IWX_STATION_ID) {
+        itlBaFailStage = failureStage;
+        itlBaFailErr = err;
+    }
     if (awdlCoexTx && stationId == IWX_MONITOR_STA_ID)
         awdlCoexQueueStage = failureStage;
     if (stationId == IWX_MONITOR_STA_ID)
@@ -5888,9 +5896,10 @@ static void itlBaUpdate(void)
         cur = r.cur; tail = r.tail; queued = r.queued; count = r.ring_count;
     }
     snprintf(itlBaStats, sizeof(itlBaStats),
-             "starts=%u q=%u err=%u aggTx=%u plainTx=%u rawNotif=%u refused=%u notif=%u txed=%u done=%u rate=%08x queued=%u tfd=%u ring=%d/%d/%d/%u",
+             "starts=%u q=%u err=%u aggTx=%u plainTx=%u rawNotif=%u refused=%u notif=%u txed=%u done=%u rate=%08x queued=%u tfd=%u ring=%d/%d/%d/%u fail=%s/%d fwq=%d",
              itlBaStarts, itlBaAllocQ, itlBaAllocErr, itlBaAggFrames, itlBaPlainFrames, itlBaRawNotifs, awdlReclaimRefused,
-             itlBaNotifs, itlBaTxed, itlBaDone, itlBaRate, itlBaQueuedLast, itlBaTfdLast, cur, tail, queued, count);
+             itlBaNotifs, itlBaTxed, itlBaDone, itlBaRate, itlBaQueuedLast, itlBaTfdLast, cur, tail, queued, count,
+             itlBaFailStage, itlBaFailErr, itlBaFailQueue);
 }
 
 void ItlIwx::
