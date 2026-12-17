@@ -5876,13 +5876,21 @@ iwx_updatedtim(struct ieee80211com *ic)
 
 // TX aggregation journal (ItlwmBaStats): what the BA path did on this association.
 static uint32_t itlBaStarts, itlBaAllocQ, itlBaAllocErr, itlBaAggFrames, itlBaNotifs, itlBaTxed, itlBaDone, itlBaRate;
-static uint32_t itlBaPlainFrames, itlBaQueuedLast, itlBaTfdLast;
+static uint32_t itlBaPlainFrames, itlBaQueuedLast, itlBaTfdLast, itlBaRawNotifs;
+static struct iwx_softc *itlBaSc;
 static void itlBaUpdate(void)
 {
+    // ring = cur/tail/queued/count of the aggregation queue: a ring that fills and never drains is a stalled queue.
+    int cur = -1, tail = -1, queued = -1;
+    unsigned count = 0;
+    if (itlBaSc && itlBaAllocQ < nitems(itlBaSc->txq)) {
+        const struct iwx_tx_ring &r = itlBaSc->txq[itlBaAllocQ];
+        cur = r.cur; tail = r.tail; queued = r.queued; count = r.ring_count;
+    }
     snprintf(itlBaStats, sizeof(itlBaStats),
-             "starts=%u q=%u err=%u aggTx=%u plainTx=%u notif=%u txed=%u done=%u rate=%08x queued=%u tfd=%u",
-             itlBaStarts, itlBaAllocQ, itlBaAllocErr, itlBaAggFrames, itlBaPlainFrames, itlBaNotifs,
-             itlBaTxed, itlBaDone, itlBaRate, itlBaQueuedLast, itlBaTfdLast);
+             "starts=%u q=%u err=%u aggTx=%u plainTx=%u rawNotif=%u refused=%u notif=%u txed=%u done=%u rate=%08x queued=%u tfd=%u ring=%d/%d/%d/%u",
+             itlBaStarts, itlBaAllocQ, itlBaAllocErr, itlBaAggFrames, itlBaPlainFrames, itlBaRawNotifs, awdlReclaimRefused,
+             itlBaNotifs, itlBaTxed, itlBaDone, itlBaRate, itlBaQueuedLast, itlBaTfdLast, cur, tail, queued, count);
 }
 
 void ItlIwx::
@@ -5952,6 +5960,7 @@ iwx_ba_task(void *arg)
                 goto out;
             }
             ++itlBaStarts;
+            itlBaSc = sc;
             if ((qid = that->iwx_tvqm_alloc_txq(sc, tid, ba->ba_winstart)) < 0) {
                 ++itlBaAllocErr;
                 itlBaUpdate();
@@ -14164,6 +14173,7 @@ iwx_rx_tx_ba_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_r
     int i;
     struct iwx_tx_ring *ring;
 
+    ++itlBaRawNotifs;
     // The firmware's entry count says how many TFD records follow. Nothing is read, the station watchdog
     // isn't touched and no ring changes unless the payload holds them all and every record names an
     // allocated queue with a boundary that is safe to reclaim. (The TID isn't used as an index here.)
@@ -14182,6 +14192,7 @@ iwx_rx_tx_ba_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_r
             if (!iwx_txq_reclaim_ok(r, int(IWX_AGG_SSN_TO_TXQ_IDX(le16toh(ba_res->tfd[n].tfd_index),
                                                                    r->ring_count)))) {
                 ++awdlReclaimRefused;
+                itlBaUpdate();
                 return;
             }
         }
@@ -16173,6 +16184,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
             sc->sc_tid_data[tid].qid != IWX_INVALID_QUEUE &&
             ba->ba_state == IEEE80211_BA_AGREED) {
             qid = sc->sc_tid_data[tid].qid;
+            itlBaSc = sc;
             if ((++itlBaAggFrames & 15) == 1)
                 itlBaUpdate();
         } else if (type == IEEE80211_FC0_TYPE_DATA && !IEEE80211_IS_MULTICAST(wh->i_addr1) && (++itlBaPlainFrames & 15) == 1)
