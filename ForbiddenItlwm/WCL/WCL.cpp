@@ -986,6 +986,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
      * macOS asked for.
      */
     steerActive = false;
+    ic->ic_wcl_steer_hw = 0;
     if (AirportWCL::itlwm6gBit(256) && sae && join.ssidLength) {
         const uint8_t minRssi = ic->ic_max_rssi ? uint8_t(IEEE80211_RSSI_THRES_RATIO_5GHZ) :
             uint8_t(IEEE80211_RSSI_THRES_5GHZ);
@@ -1013,6 +1014,9 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
             itlWCLTrace('6', target[5], join.bssid[5], targetChan);
             memcpy(join.bssid, target, 6);
             steerActive = true;
+            // Bit 4096: scan only the target's channel, so the join doesn't wait for a scan of every channel.
+            if (AirportWCL::itlwm6gBit(4096))
+                ic->ic_wcl_steer_hw = targetChan;
         }
         else if (!target) {
             // Why no steering: id = nodes of the tree on 6 GHz (any SSID), a = cached 6 GHz BSS state
@@ -1095,6 +1099,7 @@ bool AirportItlwmSkywalkInterface::wclSteerFallback()
         return false;
     steerActive = false;
     ieee80211com *ic = fHalService->get80211Controller();
+    ic->ic_wcl_steer_hw = 0;
     itlWCLTrace('F', steerOrig[5], ic->ic_assoc_status, ic->ic_state);
     memcpy(joinBSSID, steerOrig, 6);
     memcpy(ic->ic_des_bssid, steerOrig, 6);
@@ -1116,6 +1121,8 @@ void AirportItlwmSkywalkInterface::finishWCLJoin(uint16_t status, uint16_t reaso
         return;
     if (!status)
         steerActive = false;
+    if (ieee80211com *steerIc = fHalService->get80211Controller())
+        steerIc->ic_wcl_steer_hw = 0;
     AirportWCL::ConnectionEvent event = {};
     event.status = status;
     event.reason = reason;

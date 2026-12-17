@@ -467,6 +467,7 @@ struct ieee80211com {
     bool ic_wcl_mac_reconfig;
     bool ic_wcl_enterprise;
     bool ic_wcl_join_requested;
+    uint8_t ic_wcl_steer_hw;   /* itlwm_6g bit 4096: hardware 6 GHz channel of a steered join; the scan visits only it (0 = off) */
     bool ic_wcl_scan_requested;
     bool ic_wcl_scan_active;
     uint8_t ic_wcl_scan_ssid_length;

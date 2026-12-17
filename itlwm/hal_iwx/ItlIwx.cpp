@@ -16976,6 +16976,12 @@ iwx_umac_scan_fill_channels(struct iwx_softc *sc,
         
         if (c->ic_flags == 0)
             continue;
+#ifdef AIRPORT_WCL
+        /* Steered 6 GHz join (itlwm_6g bit 4096): visit only the target's channel. */
+        if (ic->ic_wcl_steer_hw &&
+            (!is6g || IEEE80211_6GHZ_HWCHAN(ieee80211_chan2ieee(ic, c)) != ic->ic_wcl_steer_hw))
+            continue;
+#endif
         if (is6g) {
             /* 6 GHz: passive scan of the PSC channels, on full scans only. */
             uint8_t hw = IEEE80211_6GHZ_HWCHAN(ieee80211_chan2ieee(ic, c));
