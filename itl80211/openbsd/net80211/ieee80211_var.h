@@ -804,7 +804,17 @@ u_int	ieee80211_chan2hw(struct ieee80211com *,
 	    const struct ieee80211_channel *);
 extern char itlTxStats[200];
 extern char itlRxStats[240];	/* RX drop counters published as ItlwmRxStats */
-extern char itlBaEv[200];
+extern char itlBaEv[400];
+/* Debug journal (ItlwmDbg*): per-kind packet counts at the net80211 edge and the driver's RX drop reasons. */
+enum { ITLD_ARPQ, ITLD_ARPR, ITLD_ICMPQ, ITLD_ICMPR, ITLD_DHCPC, ITLD_DHCPS, ITLD_DNS, ITLD_TCP, ITLD_UDP,
+       ITLD_V6, ITLD_EAPOL, ITLD_OTHER, ITLD_N };
+struct itl_dbg {
+	uint32_t tx[ITLD_N], rx[ITLD_N];
+	uint32_t rxMpdu, rxCrc, rxLen, rxHwdec, rxDup, rxData, rxQos, rxMgmt, rxCcmpDec, rxToNet, txBadLast, txBadCnt;
+};
+extern struct itl_dbg itlDbg;
+void itlDbgClassify(mbuf_t m, int tx);
+void itlDbgText(int part, char *buf, size_t size);
 void itlBaEvent(char c, int tid, int extra);
 extern char itlBaStats[300];	/* TX aggregation journal published as ItlwmBaStats */
 extern int ieee80211_6g_ba;	/* itlwm_6g bit 2048: treat 6 GHz HE nodes as block-ack capable (experiment, off by default) */

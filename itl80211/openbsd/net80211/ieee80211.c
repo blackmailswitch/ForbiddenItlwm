@@ -327,7 +327,67 @@ int ieee80211_6g_ba = 0;
 char itlTxStats[200];
 char itlRxStats[240];
 char itlBaStats[300];
-char itlBaEv[200];
+char itlBaEv[400];
+struct itl_dbg itlDbg;
+
+/* Count a data frame (Ethernet header first) by what it carries, for ItlwmDbgUp (received) / ItlwmDbgDown (sent). */
+void
+itlDbgClassify(mbuf_t m, int tx)
+{
+	uint8_t b[48];
+	size_t n = mbuf_pkthdr_len(m), ihl;
+	uint32_t *c = tx ? itlDbg.tx : itlDbg.rx;
+	unsigned type;
+	int k = ITLD_OTHER;
+
+	if (n < 14)
+		return;
+	if (n > sizeof(b))
+		n = sizeof(b);
+	if (mbuf_copydata(m, 0, n, (caddr_t)b) != 0)
+		return;
+	type = (b[12] << 8) | b[13];
+	if (type == 0x0806 && n >= 22) {
+		k = b[21] == 1 ? ITLD_ARPQ : b[21] == 2 ? ITLD_ARPR : ITLD_OTHER;
+	} else if (type == 0x0800 && n >= 38) {
+		ihl = (b[14] & 15) * 4;
+		if (b[23] == 1 && ihl + 14 < n)
+			k = b[14 + ihl] == 8 ? ITLD_ICMPQ : b[14 + ihl] == 0 ? ITLD_ICMPR : ITLD_OTHER;
+		else if (b[23] == 6)
+			k = ITLD_TCP;
+		else if (b[23] == 17 && ihl + 18 <= n) {
+			unsigned sp = (b[14 + ihl] << 8) | b[15 + ihl], dp = (b[16 + ihl] << 8) | b[17 + ihl];
+			if (sp == 68 && dp == 67)
+				k = ITLD_DHCPC;
+			else if (sp == 67 && dp == 68)
+				k = ITLD_DHCPS;
+			else if (sp == 53 || dp == 53)
+				k = ITLD_DNS;
+			else
+				k = ITLD_UDP;
+		}
+	} else if (type == 0x86dd) {
+		k = ITLD_V6;
+	} else if (type == 0x888e) {
+		k = ITLD_EAPOL;
+	}
+	c[k]++;
+}
+
+void
+itlDbgText(int part, char *buf, size_t size)
+{
+	const uint32_t *c = part == 2 ? itlDbg.tx : itlDbg.rx;
+	if (part == 0) {
+		snprintf(buf, size, "mpdu=%u crc=%u len=%u hwdec=%u dup=%u data=%u qos=%u mgmt=%u ccmpdec=%u toNet=%u txbad=%u last=%x",
+		    itlDbg.rxMpdu, itlDbg.rxCrc, itlDbg.rxLen, itlDbg.rxHwdec, itlDbg.rxDup, itlDbg.rxData, itlDbg.rxQos,
+		    itlDbg.rxMgmt, itlDbg.rxCcmpDec, itlDbg.rxToNet, itlDbg.txBadCnt, itlDbg.txBadLast);
+		return;
+	}
+	snprintf(buf, size, "arpReq=%u arpRep=%u icmpReq=%u icmpRep=%u dhcpC=%u dhcpS=%u dns=%u tcp=%u udp=%u v6=%u eapol=%u other=%u",
+	    c[ITLD_ARPQ], c[ITLD_ARPR], c[ITLD_ICMPQ], c[ITLD_ICMPR], c[ITLD_DHCPC], c[ITLD_DHCPS], c[ITLD_DNS],
+	    c[ITLD_TCP], c[ITLD_UDP], c[ITLD_V6], c[ITLD_EAPOL], c[ITLD_OTHER]);
+}
 /* Ring of the last Block Ack events (published as ItlwmBaEv): letter, TID, extra. */
 void
 itlBaEvent(char c, int tid, int extra)

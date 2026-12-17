@@ -13148,6 +13148,7 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
     ni = ieee80211_find_rxnode(ic, wh);
     if ((rxi->rxi_flags & IEEE80211_RXI_HWDEC) &&
         iwx_ccmp_decap(sc, m, ni, rxi) != 0) {
+        ++itlDbg.rxCcmpDec;
         ifp->netStat->inputErrors++;
         mbuf_freem(m);
         ieee80211_release_node(ic, ni);
@@ -13203,6 +13204,16 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
                      m, BPF_DIRECTION_IN);
     }
 #endif
+    {
+        const uint8_t fc0 = mbuf_len(m) ? mtod(m, const uint8_t *)[0] : 0;
+        if ((fc0 & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA) {
+            ++itlDbg.rxData;
+            if (fc0 & 0x80)
+                ++itlDbg.rxQos;
+        } else if ((fc0 & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_MGT)
+            ++itlDbg.rxMgmt;
+        ++itlDbg.rxToNet;
+    }
     ieee80211_inputm(IC2IFP(ic), m, ni, rxi, ml);
     ieee80211_release_node(ic, ni);
 }
@@ -13668,6 +13679,7 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
     size_t desc_size;
     
     desc = (struct iwx_rx_mpdu_desc *)pktdata;
+    ++itlDbg.rxMpdu;
     if (sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210)
         desc_size = sizeof(struct iwx_rx_mpdu_desc);
     else
@@ -13681,6 +13693,7 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
     }
     if (!(desc->status & htole16(IWX_RX_MPDU_RES_STATUS_CRC_OK)) ||
         !(desc->status & htole16(IWX_RX_MPDU_RES_STATUS_OVERRUN_OK))) {
+        ++itlDbg.rxCrc;
         mbuf_freem(m);
         return; /* drop */
     }
@@ -13715,6 +13728,7 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
         return;
     }
     if (len > maxlen - desc_size) {
+        ++itlDbg.rxLen;
         IC2IFP(ic)->netStat->inputErrors++;
         mbuf_freem(m);
         return;
@@ -13814,6 +13828,7 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
     }
     const uint32_t diagNotCcm = ic->ic_stats.is_ccmp_hw_notccm, diagMic = ic->ic_stats.is_ccmp_hw_micfail;
     if (iwx_rx_hwdecrypt(sc, m, le16toh(desc->status), &rxi)) {
+        ++itlDbg.rxHwdec;
         if (itlRxDiag) {
             const unsigned kind = ic->ic_stats.is_ccmp_hw_notccm != diagNotCcm ? 0 :
                 ic->ic_stats.is_ccmp_hw_micfail != diagMic ? 1 : 3;
@@ -13839,6 +13854,7 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
         }
     }
     if (iwx_detect_duplicate(sc, m, desc, &rxi)) {
+        ++itlDbg.rxDup;
         if (awdlPeerData)
             ++awdlRxSequences.counts.duplicatesDropped;
         mbuf_freem(m);
@@ -13930,8 +13946,11 @@ iwx_rx_tx_cmd_single(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
         // Link journal (ItlwmTxStats): totals of single-frame TX completions and the last rate the firmware used.
         static uint32_t done, bad, retries;
         ++done;
-        if (status != IWX_TX_STATUS_SUCCESS)
+        if (status != IWX_TX_STATUS_SUCCESS) {
             ++bad;
+            ++itlDbg.txBadCnt;
+            itlDbg.txBadLast = le16toh(tx_resp->status.status);
+        }
         retries += tx_resp->failure_frame;
         if ((done & 31) == 0)
             snprintf(itlTxStats, sizeof(itlTxStats), "tx=%u fail=%u retr=%u rate=%08x tlc=%u tlcrate=%08x tlcver=%u",

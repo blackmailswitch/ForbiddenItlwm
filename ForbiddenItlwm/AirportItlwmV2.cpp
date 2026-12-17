@@ -2723,6 +2723,20 @@ void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
         setProperty("ITLAWDLDataStats", st);
     }
     publishRxErrors();
+    // Debug journals, refreshed every second (they used to change only when macOS asked for the channel list).
+    {
+        char dbg[300];
+        setProperty("ItlwmTxStats", itlTxStats);
+        setProperty("ItlwmRxStats", itlRxStats);
+        setProperty("ItlwmBaStats", itlBaStats);
+        setProperty("ItlwmBaEv", itlBaEv);
+        itlDbgText(0, dbg, sizeof(dbg));
+        setProperty("ItlwmDbgRx", dbg);
+        itlDbgText(1, dbg, sizeof(dbg));
+        setProperty("ItlwmDbgUp", dbg);
+        itlDbgText(2, dbg, sizeof(dbg));
+        setProperty("ItlwmDbgDown", dbg);
+    }
 #ifdef AIRPORT_WCL
     // ItlwmWCLTrace (WCL.cpp): once a second, only when something new was recorded.
     {

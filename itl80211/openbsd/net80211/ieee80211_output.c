@@ -603,6 +603,7 @@ fallback:
         }
     }
     memcpy(&eh, mtod(m, caddr_t), sizeof(struct ether_header));
+    itlDbgClassify(m, 1);
     
     ni = ieee80211_find_txnode(ic, eh.ether_dhost);
     if (ni == NULL) {

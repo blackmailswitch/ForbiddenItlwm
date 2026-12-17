@@ -1251,6 +1251,7 @@ ieee80211_decap(struct ieee80211com *ic, mbuf_t m,
             return;
         }
     }
+    itlDbgClassify(m, 0);
     ieee80211_enqueue_data(ic, m, ni, mcast, ml);
 }
 
@@ -3083,6 +3084,7 @@ ieee80211_recv_deauth(struct ieee80211com *ic, mbuf_t m,
     frm = (const u_int8_t *)&wh[1];
     
     reason = LE_READ_2(frm);
+    itlBaEvent('X', reason, 0);
 
     XYLog("Deauth received, reason %d\n", reason);
     ic->ic_deauth_reason = reason;
@@ -3149,6 +3151,7 @@ ieee80211_recv_disassoc(struct ieee80211com *ic, mbuf_t m,
     frm = (const u_int8_t *)&wh[1];
     
     reason = LE_READ_2(frm);
+    itlBaEvent('X', reason, 1);
     
     XYLog("Disassoc received, reason %d\n", reason);
     
