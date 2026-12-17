@@ -60,6 +60,9 @@ if [ "$OS_BUILD" = "$TESTED_BUILD" ]; then
 elif [ "$OS_BUILD" = "25G422" ]; then
     pass "macOS $OS_VER ($OS_BUILD, a 26.7.4 beta): on the list from 0.7.0-alpha.3, from a user's check-my-mac report;"
     warn "the final 26.7.4 may be another build. 0.7.0-alpha.2 and older keep AirDrop off here."
+elif [ "$OS_BUILD" = "25G424" ]; then
+    pass "macOS $OS_VER ($OS_BUILD): on the list from 0.7.0-beta.4, from a user's check-my-mac report;"
+    warn "0.7.0-beta.3 and older keep AirDrop off here unless -itlawdlanybuild is set."
 elif [ "$OS_BUILD" = "25G416" ]; then
     pass "macOS $OS_VER ($OS_BUILD): on the list from 0.7.0-beta.3, from a user's check-my-mac report;"
     warn "0.7.0-beta.2 and older keep AirDrop off here unless -itlawdlanybuild is set."
@@ -100,12 +103,21 @@ elif [ "${OS_MAJOR:-0}" = "14" ]; then
         warn "macOS $OS_VER ($OS_BUILD): only Sonoma 14.8.3, 14.8.4, 14.8.7, 14.8.8 and 14.8.9 are checked. On this build the Sonoma kext keeps AirDrop off"
         warn "(normal Wi-Fi may still work). Updating to 14.8.9 is the way to get AirDrop on Sonoma."
     fi
+elif [ "${OS_MAJOR:-0}" = "13" ]; then
+    # The Ventura kexts (experimental): 13.7.8 (22H730) checked offline only.
+    if [ "$OS_BUILD" = "22H730" ]; then
+        pass "macOS $OS_VER ($OS_BUILD): its Wi-Fi stack was checked offline against the Ventura kexts, but Ventura isn't"
+        warn "tested on hardware yet, so please report your result. Use the Ventura ForbiddenItlwm and BTLEAdvFixup."
+    else
+        warn "macOS $OS_VER ($OS_BUILD): only Ventura 13.7.8 (22H730) is checked. On this build the Ventura kext keeps AirDrop"
+        warn "off (normal Wi-Fi may still work). Updating to 13.7.8 is the way to get AirDrop on Ventura."
+    fi
 elif [ "${OS_MAJOR:-0}" = "26" ]; then
     warn "macOS 26 but build $OS_BUILD isn't verified yet. The driver keeps AirDrop off on it (normal Wi-Fi still works),"
     warn "unless you add -itlawdlanybuild, which risks a kernel panic. Please report this build so it can be checked."
     BLOCKERS=$((BLOCKERS + 1))
 else
-    fail "AirDrop is only built for macOS 26 (Tahoe), 15.8 (Sequoia) and 14.8.9 (Sonoma). Tested on $TESTED_VERSION ($TESTED_BUILD)."
+    fail "AirDrop is only built for macOS 26 (Tahoe), 15.8 (Sequoia), 14.8.9 (Sonoma) and 13.7.8 (Ventura). Tested on $TESTED_VERSION ($TESTED_BUILD)."
     BLOCKERS=$((BLOCKERS + 1))
 fi
 
@@ -217,12 +229,14 @@ fi
 head1 "3. Wi-Fi driver"
 KEXTS=$(kmutil showloaded --list-only 2>/dev/null | awk '{print $6, $7}')
 kext_version() { printf '%s\n' "$KEXTS" | awk -v id="$1" '$1 == id { gsub(/[()]/, "", $2); print $2; exit }'; }
-FORBIDDEN=$(kext_version org.forbiddenitlwm.ForbiddenItlwm)
+# com.retropineaple.* from 0.7.0-beta.4; org.forbiddenitlwm.* up to 0.7.0-beta.3.
+FORBIDDEN=$(kext_version com.retropineaple.ForbiddenItlwm)
+[ -z "$FORBIDDEN" ] && FORBIDDEN=$(kext_version org.forbiddenitlwm.ForbiddenItlwm)
 AIRPORT=$(kext_version com.zxystd.AirportItlwm)
 ITLWM=$(kext_version com.zxystd.itlwm)
 # kmutil doesn't list it on every machine (#73, macOS 26.7.4 RC); the driver's own registry entry still shows it.
 FORBIDDEN_IOREG=""
-if [ -z "$FORBIDDEN" ] && ioreg -l -w0 2>/dev/null | grep -q '"CFBundleIdentifier" = "org.forbiddenitlwm.ForbiddenItlwm"'; then
+if [ -z "$FORBIDDEN" ] && ioreg -l -w0 2>/dev/null | grep -q -E '"CFBundleIdentifier" = "(com\.retropineaple|org\.forbiddenitlwm)\.ForbiddenItlwm"'; then
     FORBIDDEN_IOREG=1
 fi
 if [ -n "$FORBIDDEN_IOREG" ]; then
@@ -279,7 +293,8 @@ else
 fi
 IBTFW=$(kext_version com.zxystd.IntelBluetoothFirmware)
 BTFIX=$(kext_version as.acidanthera.BlueToolFixup)
-BTLEADV=$(kext_version org.forbiddenitlwm.BTLEAdvFixup)
+BTLEADV=$(kext_version com.retropineaple.BTLEAdvFixup)
+[ -z "$BTLEADV" ] && BTLEADV=$(kext_version org.forbiddenitlwm.BTLEAdvFixup)
 [ -z "$BTLEADV" ] && BTLEADV=$(kext_version org.itlwmawdl.BTLEAdvFixup)
 IBTPATCH=$(kext_version com.zxystd.IntelBTPatcher)
 LILU=$(kext_version as.vit9696.Lilu)
@@ -311,14 +326,14 @@ fi
 if [ -n "$BTLEADV" ]; then pass "BTLEAdvFixup $BTLEADV is loaded."; else info "BTLEAdvFixup isn't loaded. It's part of the AirDrop package."; fi
 [ -n "$IBTPATCH" ] && [ -n "$BTLEADV" ] && warn "IntelBTPatcher and BTLEAdvFixup are both loaded. The tested setup disables IntelBTPatcher, as both hook the same USB requests."
 # BTLEAdvFixup patches four places in bluetoothd. Its patterns are exact bytes from macOS 26.7.1
-# (25G241) and 26.7.3 (25G342) for the Tahoe build, from 15.8.3 (24H241) and 15.7.x for the Sequoia build, and from 14.8.9 and 14.8.7 for Sonoma, so
+# (25G241) and 26.7.3 (25G342) for the Tahoe build, from 15.8.3 (24H241) and 15.7.x for the Sequoia build, from 14.8.9 and 14.8.7 for Sonoma, and from 13.7.8 (22H730) for Ventura, so
 # they only match a bluetoothd of one of those builds. This reads /usr/sbin/bluetoothd
 # (read-only) and counts each site in its original form and, when BTLEAdvFixup is already running and
 # the page cache returns the patched page, in its patched form. Generated from
 # BTLEAdvFixup/BTLEAdvPatches.hpp; keep the two in step.
 BTD=/usr/sbin/bluetoothd
 if [ -r "$BTD" ] && command -v perl >/dev/null 2>&1; then
-    BT_SET=tahoe; [ "${OS_MAJOR:-0}" = "15" ] && BT_SET=sequoia; [ "${OS_MAJOR:-0}" = "14" ] && BT_SET=sonoma
+    BT_SET=tahoe; [ "${OS_MAJOR:-0}" = "15" ] && BT_SET=sequoia; [ "${OS_MAJOR:-0}" = "14" ] && BT_SET=sonoma; [ "${OS_MAJOR:-0}" = "13" ] && BT_SET=ventura
     BT_PATTERNS=$(BT_SET=$BT_SET perl -0777 -ne '
         sub n { my $hex = shift; my $re = join "", map { "\\x$_" } ($hex =~ /(..)/g); my $c = () = /$re/sg; return $c; }
         my (@advertising, @scanning, @randomAddress, @extendedConnection);
@@ -329,6 +344,12 @@ if [ -r "$BTD" ] && command -v perl >/dev/null 2>&1; then
             @randomAddress = (n("83b8c402000003772331ffe8fca4d6ff") + n("83b8c402000003772331ffe800a6d6ff"), n("83b8c402000003772390909090909090"));
             @extendedConnection = (n("0fb6bd6effffffe8c8bfd7ff") + n("0fb6bd6effffffe8ccc0d7ff"),
                                    n("bf010000009090e8c8bfd7ff") + n("bf010000009090e8ccc0d7ff"));
+        } elsif ($ENV{BT_SET} eq "ventura") {
+            # 13.7.8 (22H730).
+            @advertising = (n("84c00f8432010000e8ec1bfcff488b084889c7ff911806000089c3"), n("84c0909090909090e8ec1bfcff488b084889c7b8010000009089c3"));
+            @scanning = (n("84c00f8432010000e87c1efcff488b084889c7ff917006000089c3"), n("84c0909090909090e87c1efcff488b084889c7b8010000009089c3"));
+            @randomAddress = (n("83b88002000003772331ffe8148fdaff"), n("83b88002000003772390909090909090"));
+            @extendedConnection = (n("410fb6ffe895a4dbff"), n("31ffffc7e895a4dbff"));
         } elsif ($ENV{BT_SET} eq "sequoia") {
             # 15.8.x, plus the 15.7.x set (15.7.3, 15.7.8, 15.7.9). Only one set can match a given bluetoothd.
             @advertising = (n("84c00f8438010000e8104cf9ff488b084889c7ff91c00700004189c6") + n("84c00f8438010000e8c04cf9ff488b084889c7ff91c00700004189c6"),
@@ -482,13 +503,6 @@ if [ -n "$MARKER" ]; then
     get() { printf '%s\n' "$REG" | sed -n "s/^\"ITLAWDLCoex$1\" = //p" | head -1 | tr -d '"'; }
     CH=$(get Channel); W=$(get OwnWidth); CL=$(get CountryLearned); ADDED=$(get Added); P5=$(get Peer5GHz)
     COUNTRY_NOTE="country learned: ${CL:-?}"
-    if [ "$CC_OVERRIDE_ACCEPTED" = "1" ]; then
-        if [ -n "$CC_OVERRIDE" ]; then
-            COUNTRY_NOTE="country override: ${CC_OVERRIDE_ACTIVE:-$CC_OVERRIDE}"
-        else
-            COUNTRY_NOTE="country from macOS: ${CC_OVERRIDE_ACTIVE:-?}"
-        fi
-    fi
     if [ -z "$ADDED" ]; then
         warn "No listener status yet. Join a Wi-Fi network and wait a minute, then run this again."
     elif { [ "$CH" = "149" ] || [ "$CH" = "44" ]; } && [ "$W" = "80" ]; then
@@ -507,11 +521,7 @@ if [ -n "$MARKER" ]; then
             1) info "Your iPhone's latest schedule names neither 149 nor 44.";;
         esac
         NOTICES=$(get CountryNotices); ANSWERS=$(get CountryAnswers)
-        if [ "$CC_OVERRIDE_ACCEPTED" = "1" ] && [ -n "$CC_OVERRIDE" ]; then
-            pass "The firmware country is locked to ${CC_OVERRIDE_ACTIVE:-$CC_OVERRIDE} via itlwm_cc=$CC_OVERRIDE."
-        elif [ "$CC_OVERRIDE_ACCEPTED" = "1" ]; then
-            pass "The firmware country is set to ${CC_OVERRIDE_ACTIVE:-?} from macOS's country code."
-        elif [ "$CL" = "Yes" ] && [ "$CH" != "149" ] && [ "$CH" != "44" ]; then
+        if [ "$CL" = "Yes" ] && [ "$CH" != "149" ] && [ "$CH" != "44" ]; then
             warn "The firmware learned a country this boot but still keeps the listener off channels 149 and 44. Its"
             warn "rules for this country don't allow AirDrop there, and the driver accepts that."
         elif [ "$CL" = "Yes" ]; then

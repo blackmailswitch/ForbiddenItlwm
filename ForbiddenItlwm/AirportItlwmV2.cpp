@@ -277,7 +277,9 @@ extern const uintptr_t itlNativeAWDLPeerManagerVtable[] __asm__("__ZTV22IO80211A
 static constexpr size_t kItlAwdlPmRxOff = 0x79c, kItlAwdlPmTxOff = 0x7b0;
 #elif __IO80211_TARGET == __MAC_15_2
 static constexpr size_t kItlAwdlPmRxOff = 0x78c, kItlAwdlPmTxOff = 0x7a0;
-#elif __IO80211_TARGET == __MAC_14_4
+#elif __IO80211_TARGET == __MAC_14_4 || defined(ITL_VENTURA)
+// Ventura 22H730 uses Sonoma's offsets (IO80211AWDLPeerManager::updateServiceRegistrationStats and
+// updatePacketStatsPerPeriod read the same two fields).
 static constexpr size_t kItlAwdlPmRxOff = 0x77c, kItlAwdlPmTxOff = 0x790;
 #else
 static constexpr size_t kItlAwdlPmRxOff = 0, kItlAwdlPmTxOff = 0;
@@ -522,7 +524,13 @@ void ItlAWDLInterface::runPeerCache()
             // IO80211VirtualInterface::cachePeer: addPeerToFWCache with IO80211's own checks; the second argument
             // comes back 1 when the peer was cached already.
             unsigned int already = 0;
+#ifdef ITL_VENTURA
+            // Ventura has no cachePeer: addPeerToCache goes through IO80211AWDLPeerManager::addPeerToCache to the
+            // same addPeerToFWCache and reports nothing back, so the peer counts as newly cached.
+            addPeerToCache(due[i]);
+#else
             cachePeer(reinterpret_cast<ether_addr *>(due[i]), &already);
+#endif
             peerCache.answered(due[i], already);
             changed = true;
         }
@@ -1170,8 +1178,8 @@ IOReturn ItlAWDLInterface::receiveManagementFrame(IO80211Controller *controller,
 {
     if (!nativeStarted || !queueWorkLoop || !queueWorkLoop->inGate())
         return kIOReturnNotReady;
-#if __IO80211_TARGET == __MAC_14_4
-    auto *pool = itlGetInterfaceMgmtFramePool(this);   // Sonoma: the virtual interface owns the pool
+#if __IO80211_TARGET == __MAC_14_4 || defined(ITL_VENTURA)
+    auto *pool = itlGetInterfaceMgmtFramePool(this);   // Sonoma and Ventura: the virtual interface owns the pool
 #else
     auto *pool = itlGetMgmtFramePool(controller);
 #endif
@@ -1747,8 +1755,8 @@ IOReturn ItlAWDLInterface::initializeNetwork(IO80211Controller *controller,
     // interface (EINVAL from kern_nexus_controller_alloc_net_provider_instance), so awdl0 was never attached
     // (#7, #13, #16; found by #19 on 15.6). 1 makes a packet pool, as Apple's own drivers use. Tahoe keeps
     // the 0 every Tahoe test ran with. itlawdlpooltype=0..2 overrides it for tests.
-#if __IO80211_TARGET == __MAC_15_2 || __IO80211_TARGET == __MAC_14_4
-    UInt32 poolType = 1;
+#if __IO80211_TARGET == __MAC_15_2 || __IO80211_TARGET == __MAC_14_4 || defined(ITL_VENTURA)
+    UInt32 poolType = 1;   // Ventura: the type Apple's own 22H730 Broadcom driver passes for its pools
 #else
     UInt32 poolType = 0;
 #endif
@@ -2514,6 +2522,22 @@ static void itlAwStartFire(OSObject *owner, IOTimerEventSource *sender)
         ++itlInfraFeedsAw;
         self->reportInfraTraffic();
         auto awdl = static_cast<ItlAWDLInterface *>(self->fAWDLInterface);
+#if defined(ITL_VENTURA)
+        // Ventura 22H730: reportDataPathEvents' AW-start case copies the u32 at +0x04 into the peer manager's sync
+        // state (ivars +0x4104; printState: 0 Stopped, 1 Master, 2 Slave, 3 NeMaster). actionFrameProcessInput drops
+        // every action frame while it is 0, so no peer is ever added, and IO80211AWDLMulticastPeer::prepareForTransmit
+        // holds multicast (Sonoma's actionFrameProcessInput has no such check, 23J631). 1 when the driver is its own master,
+        // 2 when it follows a peer's clock, as the chip would report.
+        {
+            const uint32_t syncState = itlAWDLAwStartFollowing ? 2 : 1;
+            memcpy(ev + 4, &syncState, sizeof(syncState));
+            static uint32_t itlAwStartSyncStateLast;
+            if (syncState != itlAwStartSyncStateLast) {
+                itlAwStartSyncStateLast = syncState;
+                self->setProperty("ItlwmAWDLAwStartSyncState", syncState, 32);
+            }
+        }
+#endif
         awdl->postMessage(APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START, ev, sizeof(ev), false);
         ++itlAwStartPosted;
         // D5: event 46 when the role changes, as the chip's master and slave events do.
@@ -2837,7 +2861,7 @@ initCCLogs()
     driverLogOptions.pad10 = 2;
     driverLogOptions.file_options = 0;
     driverLogOptions.log_policy = 0;
-    driverLogPipe = CCPipe::withOwnerNameCapacity(this, "org.forbiddenitlwm.ForbiddenItlwm", "DriverLogs", &driverLogOptions);
+    driverLogPipe = CCPipe::withOwnerNameCapacity(this, "com.retropineaple.ForbiddenItlwm", "DriverLogs", &driverLogOptions);
     XYLog("%s driverLogPipeRet %d\n", __FUNCTION__, driverLogPipe != NULL);
 #ifdef AIRPORT_WCL
     if (!driverLogPipe || !getWorkLoop())
@@ -2868,7 +2892,7 @@ initCCLogs()
     driverLogOptions.pad10 = LOWER32(0x202800000);
     driverLogOptions.file_options = 0;
     driverLogOptions.log_policy = 0;
-    driverDataPathPipe = CCPipe::withOwnerNameCapacity(this, "org.forbiddenitlwm.ForbiddenItlwm", "DatapathEvents", &driverLogOptions);
+    driverDataPathPipe = CCPipe::withOwnerNameCapacity(this, "com.retropineaple.ForbiddenItlwm", "DatapathEvents", &driverLogOptions);
     XYLog("%s driverDataPathPipeRet %d\n", __FUNCTION__, driverDataPathPipe != NULL);
 #ifdef AIRPORT_WCL
     if (!driverDataPathPipe)
@@ -2885,7 +2909,7 @@ initCCLogs()
     strlcpy(driverLogOptions.name, "0", sizeof(driverLogOptions.name));
     strlcpy(driverLogOptions.directory_name, "WiFi", sizeof(driverLogOptions.directory_name));
     driverLogOptions.pipe_size = 128;
-    driverSnapshotsPipe = CCPipe::withOwnerNameCapacity(this, "org.forbiddenitlwm.ForbiddenItlwm", "StateSnapshots", &driverLogOptions);
+    driverSnapshotsPipe = CCPipe::withOwnerNameCapacity(this, "com.retropineaple.ForbiddenItlwm", "StateSnapshots", &driverLogOptions);
     XYLog("%s driverSnapshotsPipeRet %d\n", __FUNCTION__, driverSnapshotsPipe != NULL);
 #ifdef AIRPORT_WCL
     if (!driverSnapshotsPipe)
@@ -3016,6 +3040,11 @@ bool AirportItlwm::startDriver(IOService *provider)
 #elif __IO80211_TARGET == __MAC_26_0
     if (version_major != 25) {
         IOLog("ForbiddenItlwm: this kext is for macOS Tahoe; not starting on Darwin %d.%d\n", version_major, version_minor);
+        return false;
+    }
+#elif defined(ITL_VENTURA)
+    if (version_major != 22) {
+        IOLog("ForbiddenItlwm: this kext is for macOS Ventura; not starting on Darwin %d.%d\n", version_major, version_minor);
         return false;
     }
 #elif __IO80211_TARGET == __MAC_14_4
@@ -3314,6 +3343,13 @@ const
 {
     return _fWorkloop;
 }
+
+#ifdef ITL_VENTURA
+IO80211WorkQueue *AirportItlwm::getWorkQueue() const
+{
+    return _fWorkloop;
+}
+#endif
 
 #ifdef AIRPORT_WCL
 CommonFaultReporter *AirportItlwm::getFaultReporterFromDriver()
@@ -3721,7 +3757,16 @@ enableFeature(IO80211FeatureCode code, void *data)
     return 102;
 }
 
+#ifdef ITL_VENTURA
+void AirportItlwm::getLogPipes(CCPipe**logPipe, CCPipe**eventPipe, CCPipe**snapshotsPipe)
+{
+    getLogPipesResult(logPipe, eventPipe, snapshotsPipe);
+}
+
+bool AirportItlwm::getLogPipesResult(CCPipe**logPipe, CCPipe**eventPipe, CCPipe**snapshotsPipe)
+#else
 bool AirportItlwm::getLogPipes(CCPipe**logPipe, CCPipe**eventPipe, CCPipe**snapshotsPipe)
+#endif
 {
     bool ret = false;
     if (logPipe) {
@@ -3957,10 +4002,12 @@ getPOWER(OSObject *object,
         return kIOReturnError;
     pd->version = APPLE80211_VERSION;
     pd->num_radios = 4;
-    pd->power_state[0] = power_state;
-    pd->power_state[1] = power_state;
-    pd->power_state[2] = power_state;
-    pd->power_state[3] = power_state;
+    // -itlwmrfkillpower: a hardware RF-kill switch (airplane key) reads as radio power off.
+    uint32_t state = fHalService->get80211Controller()->ic_hw_rfkill ? APPLE80211_POWER_OFF : power_state;
+    pd->power_state[0] = state;
+    pd->power_state[1] = state;
+    pd->power_state[2] = state;
+    pd->power_state[3] = state;
     return kIOReturnSuccess;
 }
 
@@ -4035,6 +4082,7 @@ static void noteUnhandledRequest(IOService *owner, const char *entry, unsigned c
     owner->setProperty("ItlwmUnhandledRequest", snapshot);
 }
 
+#ifndef ITL_VENTURA
 SInt32 AirportItlwm::apple80211_ioctl(IO80211SkywalkInterface *interface,unsigned long cmd,void *data, bool b1, bool b2)
 {
     if (!ml_at_interrupt_context())
@@ -4046,7 +4094,68 @@ SInt32 AirportItlwm::apple80211_ioctl(IO80211SkywalkInterface *interface,unsigne
     return super::apple80211_ioctl(interface, cmd, data, b1, b2);
 #endif
 }
+#endif
 
+#ifdef ITL_VENTURA
+// Ventura: IO80211Family's per-ioctl handlers (gGetHandlerTable/gSetHandlerTable) forward every station ioctl here
+// with 0xc03069c9 (get) or 0x803069c8 (set). AirportVenturaIOCTL.cpp routes them to the same handlers the
+// Sonoma-and-later IO80211InfraProtocol methods reach.
+// Ventura's IO80211ScanManager starts scans and collects their results through this path, so these two
+// requests never reach the user-client size table the generated dispatch is built from.
+// - SCAN_REQ (set, 10): startScan passes its own scan buffer (the 0x1590-byte native request that
+//   setSCAN_REQ already expects on Sonoma).
+// - SCAN_RESULT (get, 11): scanDone passes the address of an apple80211_scan_result pointer (followed by a
+//   timestamp it fills itself), stores nothing else, and copies 0x48c bytes from that pointer at once. The
+//   driver keeps the result here between the request and that copy. Only the gated scanDone loop asks.
+static struct apple80211_scan_result itlVenturaScanResult;
+
+SInt32 AirportItlwm::apple80211SkywalkRequest(UInt request,int cmd,IO80211SkywalkInterface *interface,void *data)
+{
+    static_assert(sizeof(apple80211_scan_result) == 0x48c, "Ventura scanDone copies 0x48c bytes");
+    if (fNetIf && interface == static_cast<IO80211SkywalkInterface *>(fNetIf)) {
+        AirportItlwmSkywalkInterface *sta = static_cast<AirportItlwmSkywalkInterface *>(fNetIf);
+        if (request == 0x803069c8 && cmd == APPLE80211_IOC_SCAN_REQ) {   // SIOCSA80211
+            if (!data)
+                return kIOReturnBadArgument;
+            return sta->setSCAN_REQ(static_cast<apple80211_scan_data *>(data));
+        }
+        if (request == 0xc03069c9 && cmd == APPLE80211_IOC_SCAN_RESULT) {   // SIOCGA80211
+            if (!data)
+                return kIOReturnBadArgument;
+            const IOReturn status = sta->getSCAN_RESULT(&itlVenturaScanResult);
+            if (status == kIOReturnSuccess)
+                *static_cast<apple80211_scan_result **>(data) = &itlVenturaScanResult;
+            return status;
+        }
+    }
+    SInt32 ret = itlVenturaStationRequest(request, cmd, interface, data);
+    if (ret == kIOReturnUnsupported)
+        noteUnhandledRequest(this, "skywalk1", unsigned(cmd), request);
+    return ret;
+}
+
+// Ventura: IO80211Family's AWDL code (IO80211PeerManager::ioctl_internal) sends its requests for the AWDL interface
+// here. Sonoma routes the same requests through apple80211RouteInternal to the AWDL interface's handlers.
+// The handler-table requests that name awdl0 (from wifip2pd, configd and others) arrive here too: a handler such as
+// getVersion calls IO80211Controller::apple80211VirtualRequestIoctl when it has a virtual interface, and that jumps
+// to apple80211VirtualRequest (22H730). They go to the awdl0 handlers the station dispatcher holds for them, sized
+// as Ventura's handler tables pass them. Without this, DRIVER_VERSION on awdl0 failed (45), so wifip2pd couldn't
+// bind awdl0 through its user client ("Driver version query failed with 45") and fell back to the ioctl path, and
+// it never posted peer presence, which IO80211 waits for before it sends unicast to a peer (IO80211AWDLPeer::pppDone).
+// The sized cases go first. Only CARD_CAPABILITIES (12) is in both lists: the handler table's legacy path passes it
+// 20 bytes and the driver's structure is 25 (the handler clears all of it); its bits all sit in the first 20.
+SInt32 AirportItlwm::apple80211VirtualRequest(UInt request, int cmd, IO80211VirtualInterface *vif, void *data)
+{
+    SInt32 ret = kIOReturnUnsupported;
+    if (vif && fAWDLInterface && vif == fAWDLInterface)
+        ret = itlVenturaStationRequest(request, cmd, vif, data);
+    if (ret == kIOReturnUnsupported)
+        ret = itlVenturaVirtualRequest(request, cmd, vif, data);
+    if (ret == kIOReturnUnsupported)
+        noteUnhandledRequest(this, "virtual", unsigned(cmd), request);
+    return ret;
+}
+#else
 SInt32 AirportItlwm::apple80211SkywalkRequest(UInt request,int cmd,IO80211SkywalkInterface *interface,void *data)
 {
     if (!ml_at_interrupt_context())
@@ -4054,7 +4163,9 @@ SInt32 AirportItlwm::apple80211SkywalkRequest(UInt request,int cmd,IO80211Skywal
     noteUnhandledRequest(this, "skywalk1", unsigned(cmd), request);
     return kIOReturnUnsupported;
 }
+#endif
 
+#ifndef ITL_VENTURA
 SInt32 AirportItlwm::apple80211SkywalkRequest(UInt request,int cmd,IO80211SkywalkInterface *interface,void *data,void *)
 {
     if (!ml_at_interrupt_context())
@@ -4062,6 +4173,7 @@ SInt32 AirportItlwm::apple80211SkywalkRequest(UInt request,int cmd,IO80211Skywal
     noteUnhandledRequest(this, "skywalk2", unsigned(cmd), request);
     return kIOReturnUnsupported;
 }
+#endif
 
 IOReturn AirportItlwm::enableAdapter(IONetworkInterface *netif)
 {

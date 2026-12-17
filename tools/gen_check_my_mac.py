@@ -17,13 +17,14 @@ header = (root / 'BTLEAdvFixup/BTLEAdvPatches.hpp').read_text()
 script = root / 'tools/check-my-mac.pl'
 BEGIN, END = '# BEGIN GENERATED PATTERNS (tools/gen_check_my_mac.py)', '# END GENERATED PATTERNS'
 
-body = header.split('#if !defined(BTLEADV_SEQUOIA) && !defined(BTLEADV_SONOMA)', 1)[1]
+body = header.split('#if !defined(BTLEADV_SEQUOIA) && !defined(BTLEADV_SONOMA) && !defined(BTLEADV_VENTURA)', 1)[1]
 tahoe, rest = body.split('\n#elif defined(BTLEADV_SEQUOIA)\n', 1)
-sequoia, rest = rest.split('\n#else\n', 1)
+sequoia, rest = rest.split('\n#elif defined(BTLEADV_VENTURA)\n', 1)
+ventura, rest = rest.split('\n#else\n', 1)
 sonoma = rest.split('\n#endif', 1)[0]
 
 entries = []
-for build, section in (('tahoe', tahoe), ('sequoia', sequoia), ('sonoma', sonoma)):
+for build, section in (('tahoe', tahoe), ('sequoia', sequoia), ('sonoma', sonoma), ('ventura', ventura)):
     arrays = {name: bytes(int(x, 16) for x in re.findall(r'0x[0-9a-f]{2}', values))
               for name, values in re.findall(r'static const uint8_t (\w+)\[\] = \{(.*?)\};', section, re.S)}
     for name, data in arrays.items():
@@ -44,7 +45,7 @@ if '--imports' in sys.argv:
     d = Path(sys.argv[sys.argv.index('--imports') + 1])
     IB, IE = '# BEGIN GENERATED IMPORTS (tools/gen_check_my_mac.py --imports DIR)', '# END GENERATED IMPORTS'
     rows = [IB, 'our %IMPORTS = (']
-    for t in ('tahoe', 'sequoia', 'sonoma'):
+    for t in ('tahoe', 'sequoia', 'sonoma', 'ventura'):
         out = subprocess.run(['nm', '-u', str(d / t / 'ForbiddenItlwm.kext/Contents/MacOS/ForbiddenItlwm')],
                              check=True, capture_output=True, text=True).stdout
         names = '\n'.join(sorted(set(out.split()))).encode()

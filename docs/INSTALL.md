@@ -1,16 +1,17 @@
 # Installing ForbiddenItlwm
 
-This beta has been tested on one hackintosh: an HP Envy x360 13-bf with an Intel AX211, on macOS 26.7.1 (25G241), booted with OpenCore 1.0.8, with an iPhone 11. Users report it working on 26.7.2 (25G332) and 26.7.3 (25G342). The Sequoia build (15.7.3, 15.7.4, 15.7.8, 15.7.9 and 15.8 to 15.8.3) was verified offline. Users report Wi-Fi working on it. AirDrop needs 0.5.1-test1 or later; users confirmed it working on 15.8.1, 15.8.2, 15.8.3 and 15.6, on 15.8.1 and 15.8.2 before 0.6.0-beta.1. The Sonoma build (14.8.3, 14.8.4, 14.8.7, 14.8.8 and 14.8.9, test build) was verified offline, and one user reports AirDrop working on 14.8.9; it hasn't been tested on the project's hackintosh. The details are in [TESTED-HARDWARE.md](TESTED-HARDWARE.md). Read the whole page before you start.
+This beta has been tested on one hackintosh: an HP Envy x360 13-bf with an Intel AX211, on macOS 26.7.1 (25G241), booted with OpenCore 1.0.8, with an iPhone 11. Users report it working on 26.7.2 (25G332) and 26.7.3 (25G342). The Sequoia build (15.7.3, 15.7.4, 15.7.8, 15.7.9 and 15.8 to 15.8.3) was verified offline. Users report Wi-Fi working on it. AirDrop needs 0.5.1-test1 or later; users confirmed it working on 15.8.1, 15.8.2, 15.8.3 and 15.6, on 15.8.1 and 15.8.2 before 0.6.0-beta.1. The Sonoma build (14.8.3, 14.8.4, 14.8.7, 14.8.8 and 14.8.9, test build) was verified offline, and one user reports AirDrop working on 14.8.9; it hasn't been tested on the project's hackintosh. The Ventura build (13.7.8, experimental) was tested on the project's hackintosh from a USB hard disk: Wi-Fi and Bluetooth work and AirDrop finds the iPhone, but AirDrop sends and Instant Hotspot don't work yet ([VENTURA.md](VENTURA.md)). The details are in [TESTED-HARDWARE.md](TESTED-HARDWARE.md). Read the whole page before you start.
 
 ## Before you start
 
 - **Check your macOS build:** `sw_vers -buildVersion`.
-  - **Tahoe:** `25G241`, `25G332` or `25G342`, from 0.7.0-alpha.2 `25G229` (26.7) and `25G330` (26.7.2), from 0.7.0-alpha.3 the 26.7.4 beta `25G422`, and from 0.7.0-beta.3 26.7.3's later build `25G416`. Use the Tahoe kexts.
+  - **Tahoe:** `25G241`, `25G332` or `25G342`, from 0.7.0-alpha.2 `25G229` (26.7) and `25G330` (26.7.2), from 0.7.0-alpha.3 the 26.7.4 beta `25G422`, from 0.7.0-beta.3 26.7.3's later build `25G416`, and from 0.7.0-beta.4 26.7.4's later build `25G424`. Use the Tahoe kexts.
   - **Sequoia:** `24H23` (15.8) and `24H241` (15.8.3) were checked offline. Up to 0.7.0-alpha.1, `24H32` (15.8.1) and `24H232` (15.8.2) start AirDrop, but the announcement copy stays off, so other devices may not list the Mac. From 0.7.0-alpha.2, 15.8.1 (`24H32`), 15.8.2 (`24H230`, `24H232`), 15.7.3 (`24G419`), 15.7.4 (`24G517`), 15.7.8 (`24G824`) and 15.7.9 (`24G830`) are checked too, with BTLEAdvFixup patterns for 15.7.3, 15.7.8 and 15.7.9. Use the Sequoia kexts. AirDrop transfers on Sequoia need 0.5.1-test1 or later.
   - **Sonoma (test build):** `23J631` (14.8.9) was checked offline, and from 0.7.0-alpha.2 `23J220` (14.8.3), `23J319` (14.8.4), `23J520` (14.8.7) and `23J620` (14.8.8). Use the Sonoma kexts. On other Sonoma 14.4+ builds the Sonoma kext runs as plain Wi-Fi.
+  - **Ventura (experimental):** `22H730` (13.7.8), from 0.7.0-beta.4, checked offline from Apple's installer. On the project's hackintosh Wi-Fi and Bluetooth work, but AirDrop sends and Instant Hotspot don't yet ([VENTURA.md](VENTURA.md)). Use the Ventura kexts.
   - On another build of these macOS versions the driver keeps AirDrop off and works as plain Wi-Fi, apart from "expected" Sequoia 15.8.x kernels (AirDrop starts without the announcement copy) and with `-itlawdlanybuild`. Each kext starts only on its own macOS version.
   - If your build isn't listed, run `perl tools/check-my-mac.pl` and paste its output in [discussion #98](https://github.com/retropineaple/ForbiddenItlwm/discussions/98), so support can be added ([CHECK-MY-MAC](CHECK-MY-MAC.md)).
-- **Use the kexts for your macOS version.** ForbiddenItlwm and BTLEAdvFixup are built separately for Tahoe, Sequoia and Sonoma. A ForbiddenItlwm built for the other version refuses to start, and BTLEAdvFixup's patterns won't match.
+- **Use the kexts for your macOS version.** ForbiddenItlwm and BTLEAdvFixup are built separately for Tahoe, Sequoia, Sonoma and Ventura. A ForbiddenItlwm built for another version refuses to start, and BTLEAdvFixup's patterns won't match.
 - **Revert OCLP Wi-Fi root patches.** ForbiddenItlwm uses the Wi-Fi stack that ships with macOS. If you applied OpenCore Legacy Patcher's "Modern Wireless" root patches for an older AirportItlwm, revert them first. Also remove what that setup added to config.plist: a `Kernel → Block` entry for `com.apple.iokit.IOSkywalkFamily`, and injected `IOSkywalkFamily.kext` or `IO80211FamilyLegacy.kext`.
 - **Run the checker:** `bash tools/compat/check_compat.sh`. It tells you whether your card and Bluetooth are likely to work.
 - **Use a USB stick.** Copy your working EFI folder to a USB stick and make every change there. Your internal EFI stays as it is, so if anything goes wrong you just boot without the stick.
@@ -20,8 +21,8 @@ This beta has been tested on one hackintosh: an HP Envy x360 13-bf with an Intel
 
 | Kext | Where from | Notes |
 | --- | --- | --- |
-| `ForbiddenItlwm.kext` | This repository, Tahoe, Sequoia or Sonoma build | Replaces `AirportItlwm.kext` |
-| `BTLEAdvFixup.kext` | This repository, Tahoe, Sequoia or Sonoma build | Lets macOS start Bluetooth LE advertising on an Intel controller, and replaces IntelBTPatcher. BlueToolFixup is still needed next to it |
+| `ForbiddenItlwm.kext` | This repository, Tahoe, Sequoia, Sonoma or Ventura build | Replaces `AirportItlwm.kext` |
+| `BTLEAdvFixup.kext` | This repository, Tahoe, Sequoia, Sonoma or Ventura build | Lets macOS start Bluetooth LE advertising on an Intel controller, and replaces IntelBTPatcher. BlueToolFixup is still needed next to it |
 | `Lilu.kext` | [acidanthera/Lilu](https://github.com/acidanthera/Lilu) | Tested with 1.7.2 |
 | `IntelBluetoothFirmware.kext` | [OpenIntelWireless/IntelBluetoothFirmware](https://github.com/OpenIntelWireless/IntelBluetoothFirmware) | The 2.4.0 release works (users report it). The project tests 2.5.1, a build from the project's current source: 2.5.x isn't a tagged release, but [Dortania's build repository](https://dortania.github.io/builds/) has 2.5.x builds |
 | `BlueToolFixup.kext` | [acidanthera/BrcmPatchRAM](https://github.com/acidanthera/BrcmPatchRAM) | Tested with 2.7.3 |
@@ -62,6 +63,12 @@ You need the Xcode Command Line Tools (`xcode-select --install`). Full Xcode isn
    python3 tools/build.py --target sonoma --out build-sonoma
    ```
 
+   For Ventura (experimental):
+
+   ```bash
+   python3 tools/build.py --target ventura --out build-ventura
+   ```
+
    The result is `ForbiddenItlwm.kext` in the output folder. The first build also generates `include/FwBinary.cpp` from the firmware in `itlwm/firmware`.
 
 3. Build BTLEAdvFixup. It needs the Lilu SDK, which comes with Lilu's **DEBUG** release. Make a folder holding `MacKernelSDK` and the DEBUG `Lilu.kext`, then:
@@ -70,7 +77,7 @@ You need the Xcode Command Line Tools (`xcode-select --install`). Full Xcode isn
    python3 tools/build_btleadv.py --out build/btleadv --tree /path/to/that/folder
    ```
 
-   For Sequoia, add `--target sequoia`, and for Sonoma `--target sonoma`, each with its own output folder. The result is `BTLEAdvFixup.kext` in the output folder.
+   For Sequoia, add `--target sequoia`, for Sonoma `--target sonoma`, and for Ventura `--target ventura`, each with its own output folder. The result is `BTLEAdvFixup.kext` in the output folder.
 
 4. Optional, for developers: run the offline tests and the ABI audit. The audit checks every virtual slot of the AWDL interface against its macOS version's own table. It must report 568 of 568 for Tahoe, 563 of 563 for Sequoia with `--target sequoia --build build-sequoia`, and 547 of 547 for Sonoma with `--target sonoma --build build-sonoma`:
 
@@ -81,6 +88,8 @@ You need the Xcode Command Line Tools (`xcode-select --install`). Full Xcode isn
    ```bash
    python3 tools/abi/audit_vtable.py --lifecycle-overrides
    ```
+
+   For Ventura, `python3 tools/abi/audit_ventura.py build-ventura/obj` checks the three driver classes against 22H730's tables and must report 0 mismatched for each.
 
 ## OpenCore setup
 
@@ -105,6 +114,7 @@ All of this goes on the **USB stick's** EFI.
    | Tahoe | 25.0.0 | 25.99.99 |
    | Sequoia | 24.2.0 | 24.99.99 |
    | Sonoma | 23.4.0 | 23.99.99 |
+   | Ventura (experimental) | 22.0.0 | 22.99.99 |
 
    Set `IntelBTPatcher.kext` to `Enabled` = false if you have it. This is required. Make sure no `AirportItlwm.kext` or `itlwm.kext` entry is still enabled.
 
@@ -122,7 +132,7 @@ All of this goes on the **USB stick's** EFI.
    ioreg -l -w0 | grep -E '"ItlwmAWDL(InterfaceBuild|BuildCheck)"|"ITLAWDLCoex(Added|Channel|CountryLearned)"'
    ```
 
-   You should see `forbidden-0.7.0-beta.3` (`forbidden-0.7.0-beta.3-sequoia` on Sequoia, `forbidden-0.7.0-beta.3-sonoma` on Sonoma), `BuildCheck` `verified`, `Added` Yes, `Channel` 149 (or 44 where your iPhone uses 44, for example in Japan) and `CountryLearned` Yes. `Channel` 6 means the firmware hasn't opened 149 or 44: see [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+   You should see `forbidden-0.7.0-beta.4` (`forbidden-0.7.0-beta.4-sequoia` on Sequoia, `forbidden-0.7.0-beta.4-sonoma` on Sonoma, `forbidden-0.7.0-beta.4-ventura` on Ventura; the version is the one you installed), `BuildCheck` `verified`, `Added` Yes, `Channel` 149 (or 44 where your iPhone uses 44, for example in Japan) and `CountryLearned` Yes. `Channel` 6 means the firmware hasn't opened 149 or 44: see [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
 4. Or run `bash tools/compat/check_compat.sh` again. It now also reads the listener's state.
 5. Turn on AirDrop on both devices. Contacts Only works when the iPhone and the Mac share an Apple Account or know each other as contacts. Otherwise use Everyone for 10 Minutes.

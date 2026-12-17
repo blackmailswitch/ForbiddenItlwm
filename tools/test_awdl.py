@@ -48,6 +48,9 @@ subprocess.run(["python3", str(root / "tests/awdl_scan_visibility.py")], check=T
 build = subprocess.check_output(["sw_vers", "-buildVersion"], text=True).strip()
 pattern_set = {"25G241": "2671", "25G332": "2672", "25G342": "2673"}.get(build, "2671")
 subprocess.run(["python3", str(root / "tests/btleadv_patterns.py"), "--set", pattern_set], check=True)
+# The advertising set count after a Bluetooth off/on (one window for every Tahoe build).
+if build.startswith("25"):
+    subprocess.run(["python3", str(root / "tests/btleadv_advsets.py")], check=True)
 # -btleadvlocalkeys & -btleadvirklist (Instant Hotspot): check against this Mac's bluetoothd on Tahoe.
 if not os.environ.get("FORBIDDEN_SKIP_LOCALKEYS") and build.startswith("25"):
     subprocess.run(["python3", str(root / "tests/btleadv_localkeys.py")], check=True)
@@ -64,6 +67,8 @@ subprocess.run(["python3", str(root / "tests/awdl_second_channel.py")], check=Tr
 if os.environ.get("FORBIDDEN_SONOMA_BLUETOOTHD"):
     subprocess.run(["python3", str(root / "tests/btleadv_patterns.py"), "--target", "sonoma",
                     "--binary", os.environ["FORBIDDEN_SONOMA_BLUETOOTHD"]], check=True)
+    subprocess.run(["python3", str(root / "tests/btleadv_advsets.py"), "--target", "sonoma",
+                    "--binary", os.environ["FORBIDDEN_SONOMA_BLUETOOTHD"]], check=True)
 # The Tahoe 26.7.3 set needs a 26.7.3 bluetoothd. Point this at one to check it.
 if os.environ.get("FORBIDDEN_2673_BLUETOOTHD"):
     subprocess.run(["python3", str(root / "tests/btleadv_patterns.py"), "--set", "2673",
@@ -72,10 +77,20 @@ if os.environ.get("FORBIDDEN_2673_BLUETOOTHD"):
                     "--binary", os.environ["FORBIDDEN_2673_BLUETOOTHD"]], check=True)
     subprocess.run(["python3", str(root / "tests/btleadv_irk_patterns.py"),
                     "--binary", os.environ["FORBIDDEN_2673_BLUETOOTHD"]], check=True)
+    subprocess.run(["python3", str(root / "tests/btleadv_advsets.py"),
+                    "--binary", os.environ["FORBIDDEN_2673_BLUETOOTHD"]], check=True)
 # The Sequoia table needs a 15.8.3 bluetoothd, which isn't on a Tahoe Mac. Point this at one to check it.
 if os.environ.get("FORBIDDEN_SEQUOIA_BLUETOOTHD"):
     subprocess.run(["python3", str(root / "tests/btleadv_patterns.py"), "--target", "sequoia",
                     "--binary", os.environ["FORBIDDEN_SEQUOIA_BLUETOOTHD"]], check=True)
+    subprocess.run(["python3", str(root / "tests/btleadv_advsets.py"), "--target", "sequoia",
+                    "--binary", os.environ["FORBIDDEN_SEQUOIA_BLUETOOTHD"]], check=True)
+# The Ventura set needs a 13.7.8 (22H730) bluetoothd. Point this at one to check it.
+if os.environ.get("FORBIDDEN_VENTURA_BLUETOOTHD"):
+    subprocess.run(["python3", str(root / "tests/btleadv_patterns.py"), "--target", "ventura",
+                    "--binary", os.environ["FORBIDDEN_VENTURA_BLUETOOTHD"]], check=True)
+    subprocess.run(["python3", str(root / "tests/btleadv_advsets.py"), "--target", "ventura",
+                    "--binary", os.environ["FORBIDDEN_VENTURA_BLUETOOTHD"]], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_snapshot.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_bridge.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_pool_lease.py")], check=True)
@@ -97,3 +112,4 @@ subprocess.run(["python3", str(root / "tests/native_scan_driver.py")], check=Tru
 
 subprocess.run(["python3", str(root / "tests/native_scan_notifications.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_queue_generation.py")], check=True)
+subprocess.run(["python3", str(root / "tests/awdl_tvqm_teardown.py")], check=True)

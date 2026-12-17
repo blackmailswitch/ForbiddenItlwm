@@ -3884,6 +3884,9 @@ iwx_enable_rfkill_int(struct iwx_softc *sc)
                 IWX_CSR_GP_CNTRL_REG_FLAG_RFKILL_WAKE_L1A_EN);
 }
 
+// -itlwmrfkillpower: report the hardware RF-kill switch to macOS as Wi-Fi power off/on.
+static bool rfkillReportPower;
+
 int ItlIwx::
 iwx_check_rfkill(struct iwx_softc *sc)
 {
@@ -3909,6 +3912,13 @@ iwx_check_rfkill(struct iwx_softc *sc)
     }
     
     XYLog("%s RF_KILL hw: %d\n", __FUNCTION__, rv);
+    // With -itlwmrfkillpower, tell the macOS side when the hardware switch changes, so it shows
+    // Wi-Fi as off while the switch is on, the way the switch itself shows Bluetooth.
+    if (rfkillReportPower && sc->sc_ic.ic_hw_rfkill != (rv != 0)) {
+        sc->sc_ic.ic_hw_rfkill = (rv != 0);
+        if (sc->sc_ic.ic_event_handler)
+            sc->sc_ic.ic_event_handler(&sc->sc_ic, IEEE80211_EVT_RFKILL_CHANGED, NULL);
+    }
 
     splx(s);
     return rv;
@@ -4634,6 +4644,8 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
     uint8_t auxCommandVersion = IWX_FW_CMD_VER_UNKNOWN;
     bool spareMonitorAuxSlot = false;
     bool spareBaSlot = false;
+    bool fwQueueEnabled = false;
+    const int enableGen = sc->sc_generation;
     int fwqid;
     uint32_t wr_idx;
     size_t resp_len;
@@ -4747,6 +4759,7 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
     }
 
     resp = (struct iwx_tx_queue_cfg_rsp *)pkt->data;
+    fwQueueEnabled = true;
     fwqid = le16toh(resp->queue_number);
     wr_idx = le16toh(resp->write_pointer);
     // The firmware's own answer, before the host decides anything about it.
@@ -4874,6 +4887,27 @@ fail:
         sc->sc_dmat->deferRecycling();
 #endif
     iwx_free_resp(sc, &hcmd);
+    if (fwQueueEnabled && enableGen == sc->sc_generation &&
+        !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR))) {
+        if (tid >= 0 && tid < 16)
+            (void)iwx_flush_sta_tids(sc, stationId, uint16_t(1U << tid));
+        if (enableGen == sc->sc_generation &&
+            !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR))) {
+            struct iwx_tx_queue_cfg_cmd disableCmd = {};
+            disableCmd.sta_id = static_cast<uint8_t>(stationId);
+            disableCmd.tid = static_cast<uint8_t>(tid);
+            disableCmd.flags = htole16(0);
+            struct iwx_host_cmd disableHcmd = {
+                .id = IWX_SCD_QUEUE_CFG,
+                .len = { sizeof(disableCmd), },
+                .data = { &disableCmd, },
+                .flags = IWX_CMD_WANT_RESP,
+                .resp_pkt_len = sizeof(*pkt) + sizeof(*resp),
+            };
+            if (iwx_send_cmd(sc, &disableHcmd) == 0)
+                iwx_free_resp(sc, &disableHcmd);
+        }
+    }
 #ifndef AIRPORT_VTD
     iwx_reset_tx_ring(sc, ring);
 #endif
@@ -18891,6 +18925,8 @@ iwx_rs_init(struct iwx_softc *sc, struct iwx_node *in, bool update)
         cfg_cmd.chains = iwx_rs_fw_set_active_chains(iwx_fw_valid_tx_ant(sc));
         cfg_cmd.flags = iwx_rs_fw_get_config_flags(sc);
         cfg_cmd.sgi_ch_width_supp = (1 << IWX_TLC_MNG_CH_WIDTH_20MHZ);
+        if (awdlBaTx80Active)
+            cfg_cmd.sgi_ch_width_supp |= (1 << IWX_TLC_MNG_CH_WIDTH_80MHZ);
         goto send;
     }
     cfg_cmd.sta_id = IWX_STATION_ID;
@@ -20935,7 +20971,11 @@ awdlCh6TxSetup(struct iwx_softc *sc)
     if (queue < 0) {
         awdlCh6TxErr = 0x40000000U | uint32_t(-queue);
         awdlCh6TxOff = true;
-        (void)iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(rm), &rm);
+        if (gen == sc->sc_generation) {
+            (void)iwx_flush_sta_tids(sc, kAwdlCh6TxStaId, 0xffff);
+            if (gen == sc->sc_generation)
+                (void)iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(rm), &rm);
+        }
         return -queue;
     }
     awdlCh6TxQueue = queue;
@@ -22391,29 +22431,34 @@ awdlCoexTxSetup(struct iwx_softc *sc)
         // The station, and any queue the firmware made for it, has to go. If removing it fails, the
         // firmware may still own both, so setup stops until the firmware restarts. After a restart
         // there is nothing to remove.
-        if (gen == sc->sc_generation && iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(rm), &rm) &&
-            gen == sc->sc_generation) {
-            ++awdlCoexTeardownErrors;
-            awdlCoexBrokenGeneration = gen;
+        if (gen == sc->sc_generation) {
+            (void)iwx_flush_sta_tids(sc, IWX_MONITOR_STA_ID, 0xffff);
+            if (gen == sc->sc_generation && iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(rm), &rm) &&
+                gen == sc->sc_generation) {
+                ++awdlCoexTeardownErrors;
+                awdlCoexBrokenGeneration = gen;
+            }
         }
         awdlCoexPublish();
         return -queue;
     }
     if (!stillOurs()) {
-        // The queue exists, but its listener is gone. Remove the station (and with it the queue); free
-        // the ring only if that worked, otherwise keep it as an orphan for the next reset.
+        // The queue exists, but its listener is gone. Flush and remove the station (and with it the queue);
+        // free the ring only if both worked, otherwise keep it as an orphan for the next reset.
         ++awdlCoexSetupAborts;
         awdlCoexQueueStage = "aborted";
         if (gen == sc->sc_generation) {
-            if (iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(rm), &rm)) {
-                if (gen == sc->sc_generation) {
+            const int flushErr = iwx_flush_sta_tids(sc, IWX_MONITOR_STA_ID, 0xffff);
+            const int rmErr = gen == sc->sc_generation ? iwx_send_cmd_pdu(sc, IWX_REMOVE_STA, 0, sizeof(rm), &rm) : 0;
+            if (gen == sc->sc_generation) {
+                if (flushErr || rmErr) {
                     ++awdlCoexTeardownErrors;
                     awdlCoexBrokenGeneration = gen;
                     awdlCoexOrphanQueue = queue;
                     awdlCoexOrphanGen = gen;
+                } else {
+                    iwx_reset_tx_ring(sc, &sc->txq[queue]);
                 }
-            } else if (gen == sc->sc_generation) {
-                iwx_reset_tx_ring(sc, &sc->txq[queue]);
             }
         }
         awdlCoexPublish();
@@ -27132,6 +27177,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         ic->ic_wpa3 = PE_parse_boot_argn("-itlwmwpa3", &dummy, sizeof(dummy));
         timeout_set(&mccProbeTimer, mccProbeTimeout, sc);
         timeout_set(&rfkillPollTimer, rfkillPollTimeout, sc);
+        rfkillReportPower = PE_parse_boot_argn("-itlwmrfkillpower", &dummy, sizeof(dummy));
         awdlCoexIrConcurrentOff = PE_parse_boot_argn("-itlawdlnoirconcurrent", &dummy, sizeof(dummy));
         // -itllog (#38): keep the driver's own log ring (the last 512 lines of XYLog, which otherwise only
         // reaches kprintf) on in normal use, and publish it as ITLAWDLLog, so a failed wake or firmware restart
