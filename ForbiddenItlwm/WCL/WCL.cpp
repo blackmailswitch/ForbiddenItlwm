@@ -131,7 +131,9 @@ void AirportItlwmSkywalkInterface::wclPost(uint32_t id, void *data, unsigned lon
             memcpy(&first, data, 4);
         else if (data && length >= 2)
             memcpy(&first, data, 2);
-        itlWCLTrace('>', id, first, uint32_t(length));
+        // A scan that finished normally is noise: it came every ~2 s and pushed the join and leave events out of the ring.
+        if (!(id == AirportWCL::ScanDone && first == 0))
+            itlWCLTrace('>', id, first, uint32_t(length));
     }
     instance->postMessage(this, id, data, length, flag);
 }
@@ -305,7 +307,8 @@ IOReturn AirportItlwmSkywalkInterface::wclCommand(OSObject *owner, void *a0, voi
     // Trace the join, scan, leave, key and lifecycle commands; the channel, counter and BSS copies are polled.
     const uintptr_t command = uintptr_t(a1);
     const IOReturn result = wclCommandBody(owner, a0, a1, a2);
-    if (command <= 4 || (command >= 8 && command <= 12))
+    // Command 0 returning success is the scan request that goes with the ScanDone dropped above.
+    if ((command <= 4 || (command >= 8 && command <= 12)) && !(command == 0 && result == kIOReturnSuccess))
         itlWCLTrace('<', uint32_t(command), uint32_t(result), command == 12 ? uint32_t(uintptr_t(a2)) : 0);
     return result;
 }
