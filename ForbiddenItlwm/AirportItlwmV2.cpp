@@ -2736,6 +2736,21 @@ void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
         setProperty("ItlwmDbgUp", dbg);
         itlDbgText(2, dbg, sizeof(dbg));
         setProperty("ItlwmDbgDown", dbg);
+        // What itlwm_6g the code really sees: the boot-arg now, the value the WCL code cached, the one the
+        // driver read when it started, and what the bits turned into.
+        {
+            uint32_t now = 0;
+            const bool found = PE_parse_boot_argn("itlwm_6g", &now, sizeof(now));
+#ifdef AIRPORT_WCL
+            const int wcl = AirportWCL::itlwm6gMask();
+#else
+            const int wcl = -1;
+#endif
+            snprintf(dbg, sizeof(dbg), "now=%u%s wcl=%d driver=%u ba6g=%d steer256=%d scan4096=%d",
+                     now, found ? "" : "(missing)", wcl, itlIwx6gMask, ieee80211_6g_ba,
+                     (itlIwx6gMask & 256) ? 1 : 0, (itlIwx6gMask & 4096) ? 1 : 0);
+            setProperty("ItlwmMask", dbg);
+        }
     }
 #ifdef AIRPORT_WCL
     // ItlwmWCLTrace (WCL.cpp): once a second, only when something new was recorded.

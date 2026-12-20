@@ -24224,6 +24224,7 @@ iwx_init_hw(struct iwx_softc *sc)
     {
         uint32_t v = 0;
         iwx_6g_mask = PE_parse_boot_argn("itlwm_6g", &v, sizeof(v)) ? v : 0;
+        itlIwx6gMask = iwx_6g_mask;
         XYLog("itlwm_6g mask=0x%x\n", iwx_6g_mask);
         ieee80211_6ghz_join = (iwx_6g_mask & IWX_6G_JOIN) ? 1 : 0;
         ieee80211_6ghz_expose = (iwx_6g_mask & 16) ? 1 : 0;

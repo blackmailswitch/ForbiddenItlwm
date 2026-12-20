@@ -817,6 +817,7 @@ void itlDbgClassify(mbuf_t m, int tx);
 void itlDbgText(int part, char *buf, size_t size);
 void itlBaEvent(char c, int tid, int extra);
 extern char itlBaStats[300];	/* TX aggregation journal published as ItlwmBaStats */
+extern uint32_t itlIwx6gMask;
 extern int ieee80211_6g_ba;	/* itlwm_6g bit 2048: treat 6 GHz HE nodes as block-ack capable (experiment, off by default) */
 extern int ieee80211_6ghz_expose;	/* macOS sees 6 GHz BSSs: honour its BSS choice */
 struct itl6g_last_bss { int valid; u_int8_t bssid[6]; u_int8_t ssid[33]; u_int8_t ssidlen; u_int16_t chan; u_int8_t rssi; u_int32_t ms; };

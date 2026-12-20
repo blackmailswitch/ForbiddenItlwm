@@ -324,6 +324,7 @@ ieee80211_mhz2ieee(u_int freq, u_int flags)
 int ieee80211_6ghz_join = 0;
 int ieee80211_6ghz_expose = 0;
 int ieee80211_6g_ba = 0;
+uint32_t itlIwx6gMask;   /* itlwm_6g as the driver read it when it started (ItlwmMask) */
 char itlTxStats[200];
 char itlRxStats[240];
 char itlBaStats[300];

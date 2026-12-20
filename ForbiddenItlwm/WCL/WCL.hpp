@@ -17,13 +17,16 @@
 namespace AirportWCL {
 
 /* itlwm_6g boot-arg mask; bit 16 shows 6 GHz BSSs to macOS (WCL path). */
-inline bool itlwm6gBit(uint32_t bit) {
+inline int itlwm6gMask() {
     static int cached = -1;
     if (cached < 0) {
         uint32_t v = 0;
         cached = PE_parse_boot_argn("itlwm_6g", &v, sizeof(v)) ? (int)v : 0;
     }
-    return (cached & bit) != 0;
+    return cached;
+}
+inline bool itlwm6gBit(uint32_t bit) {
+    return (itlwm6gMask() & bit) != 0;
 }
 
 // The kernel's IFNET_LQM_THRESH_OFF: link quality "off".
