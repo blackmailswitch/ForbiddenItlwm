@@ -805,6 +805,8 @@ u_int	ieee80211_chan2hw(struct ieee80211com *,
 extern char itlTxStats[200];
 extern char itlRxStats[240];	/* RX drop counters published as ItlwmRxStats */
 extern char itlBaEv[400];
+extern char itlSeries[800];
+extern uint32_t itlTxDone, itlTxBad, itlTxRetr, itlTlcRateG, itlTlcCap;
 /* Debug journal (ItlwmDbg*): per-kind packet counts at the net80211 edge and the driver's RX drop reasons. */
 enum { ITLD_ARPQ, ITLD_ARPR, ITLD_ICMPQ, ITLD_ICMPR, ITLD_DHCPC, ITLD_DHCPS, ITLD_DNS, ITLD_TCP, ITLD_UDP,
        ITLD_V6, ITLD_EAPOL, ITLD_OTHER, ITLD_N };

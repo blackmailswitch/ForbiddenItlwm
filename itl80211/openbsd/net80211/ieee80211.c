@@ -329,6 +329,9 @@ char itlTxStats[200];
 char itlRxStats[240];
 char itlBaStats[300];
 char itlBaEv[400];
+char itlSeries[800];   /* per-second TX/RX series published as ItlwmSeries */
+uint32_t itlTxDone, itlTxBad, itlTxRetr, itlTlcRateG;   /* cumulative TX completion counters and the last TLC rate */
+uint32_t itlTlcCap;   /* itlwm_tlc boot-arg as the rate code read it */
 struct itl_dbg itlDbg;
 
 /* Count a data frame (Ethernet header first) by what it carries, for ItlwmDbgUp (received) / ItlwmDbgDown (sent). */

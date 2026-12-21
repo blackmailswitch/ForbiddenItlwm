@@ -13952,6 +13952,7 @@ iwx_rx_tx_cmd_single(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
             itlDbg.txBadLast = le16toh(tx_resp->status.status);
         }
         retries += tx_resp->failure_frame;
+        itlTxDone = done; itlTxBad = bad; itlTxRetr = retries;
         if ((done & 31) == 0)
             snprintf(itlTxStats, sizeof(itlTxStats), "tx=%u fail=%u retr=%u rate=%08x tlc=%u tlcrate=%08x tlcver=%u",
                      done, bad, retries, le32toh(tx_resp->initial_rate), itlTlcCount, itlTlcRate, itlTlcVer);
@@ -18998,6 +18999,16 @@ iwx_rs_fw_get_config_flags(struct iwx_softc *sc)
          IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD))
         flags &= ~IWX_TLC_MNG_CFG_FLAGS_LDPC_MSK;
 
+    {
+        uint32_t tlcCap = 0;
+        PE_parse_boot_argn("itlwm_tlc", &tlcCap, sizeof(tlcCap));
+        if (tlcCap & 4)
+            flags &= ~IWX_TLC_MNG_CFG_FLAGS_LDPC_MSK;
+        if (tlcCap & 8)
+            flags &= ~IWX_TLC_MNG_CFG_FLAGS_STBC_MSK;
+        if (tlcCap & 16)
+            return flags;   /* skips the DCM flag below */
+    }
     if ((ni->ni_flags & IEEE80211_NODE_HE) &&
         (ic->ic_he_cap_elem.phy_cap_info[3] & IEEE80211_HE_PHY_CAP3_DCM_MAX_CONST_TX_MASK) &&
         (ni->ni_he_cap_elem.phy_cap_info[3] &
@@ -19097,12 +19108,23 @@ iwx_rs_fw_he_set_enabled_rates(struct iwx_softc *sc,
     if (ni->ni_chw != IEEE80211_CHAN_WIDTH_160)
         maps[IWX_TLC_MCS_PER_BW_160] = 0xffff;
     bool ldpc = ni->ni_he_cap_elem.phy_cap_info[1] & IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD;
+    // itlwm_tlc (diagnostic): 1 = HE MCS 0-7 only, 2 = one spatial stream, 4 = no LDPC (so no MCS 10/11),
+    // 8 = no STBC, 16 = no DCM. Sum the bits you want.
+    uint32_t tlcCap = 0;
+    PE_parse_boot_argn("itlwm_tlc", &tlcCap, sizeof(tlcCap));
+    itlTlcCap = tlcCap;
+    if (tlcCap & 4)
+        ldpc = false;
     for (unsigned ss = 0; ss < IWX_TLC_NSS_MAX; ss++) {
         for (unsigned bw = 0; bw < 2; bw++) {
             uint16_t mask = ss < ni->ni_rx_nss ?
                 rs_fw_he_ieee80211_mcs_to_rs_mcs((maps[bw] >> (2 * ss)) & 3) : 0;
             if (!ldpc)
                 mask &= 0x03ff; /* HE MCS10/11 requires LDPC. */
+            if (tlcCap & 1)
+                mask &= 0x00ff;
+            if ((tlcCap & 2) && ss > 0)
+                mask = 0;
             cmd->ht_rates[ss][bw] = htole16(mask);
         }
     }
@@ -19481,6 +19503,7 @@ iwx_rs_update(struct iwx_softc *sc, struct iwx_tlc_update_notif *notif)
     XYLog("%s new rate: %s\n", __FUNCTION__, pretty_rate);
     ++itlTlcCount;
     itlTlcRate = rate_n_flags;
+    itlTlcRateG = rate_n_flags;
     itlTlcVer = notifver;
     format = rate_n_flags & IWX_RATE_MCS_MOD_TYPE_MSK;
     ni->ni_he_txrate_kbps = iwx_he_rate_kbps(rate_n_flags);

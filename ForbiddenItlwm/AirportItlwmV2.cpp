@@ -2749,7 +2749,30 @@ void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
             snprintf(dbg, sizeof(dbg), "now=%u%s wcl=%d driver=%u ba6g=%d steer256=%d scan4096=%d",
                      now, found ? "" : "(missing)", wcl, itlIwx6gMask, ieee80211_6g_ba,
                      (itlIwx6gMask & 256) ? 1 : 0, (itlIwx6gMask & 4096) ? 1 : 0);
+            uint32_t tlc = 0;
+            PE_parse_boot_argn("itlwm_tlc", &tlc, sizeof(tlc));
+            size_t l = strlen(dbg);
+            snprintf(dbg + l, sizeof(dbg) - l, " tlc=%u rcode=%u", tlc, itlTlcCap);
             setProperty("ItlwmMask", dbg);
+        }
+        // ItlwmSeries: one entry per second, oldest first: <sec>:<tx>/<retries>/<failed>/<rx mpdus> m<mcs>n<nss>w<width>
+        // (all deltas over that second; the rate is the last one the firmware reported).
+        {
+            static uint32_t sec, pTx, pRetr, pBad, pRx;
+            ++sec;
+            char e[48];
+            const uint32_t r = itlTlcRateG;
+            snprintf(e, sizeof(e), "%u:%u/%u/%u/%u m%un%uw%u ", sec, itlTxDone - pTx, itlTxRetr - pRetr,
+                     itlTxBad - pBad, itlDbg.rxMpdu - pRx, r & 0xf, ((r >> 4) & 1) + 1, (r >> 11) & 7);
+            pTx = itlTxDone; pRetr = itlTxRetr; pBad = itlTxBad; pRx = itlDbg.rxMpdu;
+            size_t l = strlen(itlSeries), n = strlen(e);
+            if (l + n >= sizeof(itlSeries)) {
+                size_t drop = sizeof(itlSeries) / 2;
+                memmove(itlSeries, itlSeries + drop, l - drop + 1);
+                l -= drop;
+            }
+            memcpy(itlSeries + l, e, n + 1);
+            setProperty("ItlwmSeries", itlSeries);
         }
     }
 #ifdef AIRPORT_WCL
