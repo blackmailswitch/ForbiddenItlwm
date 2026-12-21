@@ -1343,26 +1343,35 @@ ieee80211_add_vhtcaps(uint8_t *frm, struct ieee80211com *ic)
 }
 
 uint8_t *
-ieee80211_add_hecaps(uint8_t *frm, struct ieee80211com *ic)
+ieee80211_add_hecaps(uint8_t *frm, struct ieee80211com *ic, int no160)
 {
     uint8_t *start = frm;
+    /*
+     * no160: a 6 GHz join runs the radio at 80 MHz at most (ieee80211_he6_width), so do not claim 160 MHz support.
+     * An AP that believes we can receive 160 MHz PPDUs sends them under load, and we cannot decode them: the link
+     * works while idle and its downlink dies as soon as the AP's rate control goes wide.
+     */
+    struct ieee80211_he_cap_elem cap = ic->ic_he_cap_elem;
+    if (no160)
+        cap.phy_cap_info[0] &= ~(IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G |
+            IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_80PLUS80_MHZ_IN_5G);
     *frm++ = IEEE80211_ELEMID_EXTENSION;
     frm++;
     *frm++ = IEEE80211_ELEMID_EXT_HE_CAPABILITY;
-    memcpy(frm, &ic->ic_he_cap_elem, sizeof(ic->ic_he_cap_elem));
-    frm += sizeof(ic->ic_he_cap_elem);
+    memcpy(frm, &cap, sizeof(cap));
+    frm += sizeof(cap);
     memcpy(frm, &ic->ic_he_mcs_nss_supp.rx_mcs_80, 4);
     frm += 4;
-    if (ic->ic_he_cap_elem.phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G) {
+    if (cap.phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G) {
         memcpy(frm, &ic->ic_he_mcs_nss_supp.rx_mcs_160, 4);
         frm += 4;
     }
-    if (ic->ic_he_cap_elem.phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_80PLUS80_MHZ_IN_5G) {
+    if (cap.phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_80PLUS80_MHZ_IN_5G) {
         memcpy(frm, &ic->ic_he_mcs_nss_supp.rx_mcs_80p80, 4);
         frm += 4;
     }
     unsigned ppe = ieee80211_he_ppe_size(ic->ic_ppe_thres[0],
-        ic->ic_he_cap_elem.phy_cap_info);
+        cap.phy_cap_info);
     memcpy(frm, ic->ic_ppe_thres, ppe);
     frm += ppe;
     start[1] = frm - start - 2;
@@ -1834,7 +1843,7 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
     
     ni->ni_he_requested = ieee80211_he_supported(ic, ni);
     if (ni->ni_he_requested)
-        frm = ieee80211_add_hecaps(frm, ic);
+        frm = ieee80211_add_hecaps(frm, ic, is6g && !(itlIwx6gMask & 8192));
     if (is6g && ni->ni_he_requested) {
         /*
          * HE 6 GHz Band Capabilities (ext. element 59): min MPDU start
