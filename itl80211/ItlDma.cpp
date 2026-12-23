@@ -106,6 +106,7 @@ bool ItlDmaArena::initialize(IOPCIDevice *pci, IOService *controller, uint8_t bi
     owner->setProperty("ItlwmDMAMapper", mode);
     owner->setProperty("ItlwmDMAAddressBits", bits, 32);
     owner->setProperty("ItlwmDMAPoolBytes", BlockCount * BlockSize, 32);
+    publishStats();
     IOLog("AirportItlwm: DMA mapper=%s bits=%u pool=%u MiB\n", mode, bits, BlockCount);
     return true;
 }
@@ -152,9 +153,12 @@ bool ItlDmaArena::allocate(uint32_t size, uint32_t alignment, ItlDmaBuffer &buff
     }
     uint32_t failure = ++failures;
     uint32_t used = usedPages;
+    uint32_t retired = retiredPages;
+    bool deferred = recyclingDeferred;
     IOSimpleLockUnlock(lock);
     if (failure == 1 || !(failure & (failure - 1)))
-        IOLog("AirportItlwm: DMA pool exhausted size=%u used=%u failures=%u\n", size, used * PageSize, failure);
+        DMA_LOG("DMA pool exhausted size=%u used=%u retired=%u deferred=%u failures=%u\n",
+            size, used * PageSize, retired * PageSize, deferred ? 1U : 0U, failure);
     return false;
 }
 
@@ -172,11 +176,30 @@ void ItlDmaArena::deallocate(ItlDmaBuffer &buffer)
     auto &block = blocks[buffer.block];
     if (recyclingDeferred) {
         block.runs[buffer.page] |= Retired;
+        retiredPages += buffer.pages;
     } else {
         for (uint32_t n = 0; n < buffer.pages; n++)
             block.runs[buffer.page + n] = 0;
         usedPages -= buffer.pages;
     }
+    IOSimpleLockUnlock(lock);
+    bzero(&buffer, sizeof(buffer));
+}
+
+void ItlDmaArena::retire(ItlDmaBuffer &buffer)
+{
+    if (!buffer.arena)
+        return;
+    IOSimpleLockLock(lock);
+    if (buffer.arena != this || buffer.block >= BlockCount || !buffer.pages ||
+        buffer.page + buffer.pages > PagesPerBlock ||
+        blocks[buffer.block].runs[buffer.page] != buffer.pages) {
+        IOSimpleLockUnlock(lock);
+        panic("AirportItlwm: invalid DMA pool retire");
+    }
+    auto &block = blocks[buffer.block];
+    block.runs[buffer.page] |= Retired;
+    retiredPages += buffer.pages;
     IOSimpleLockUnlock(lock);
     bzero(&buffer, sizeof(buffer));
 }
@@ -206,8 +229,44 @@ void ItlDmaArena::reclaim()
             p += count - 1;
         }
     }
+    retiredPages = 0;
     recyclingDeferred = false;
     IOSimpleLockUnlock(lock);
+    publishStats();
+}
+
+void ItlDmaArena::publishStats()
+{
+    if (!owner || !lock)
+        return;
+    IOSimpleLockLock(lock);
+    const uint32_t used = usedPages;
+    const uint32_t high = highWaterPages;
+    const uint32_t retired = retiredPages;
+    const uint32_t fail = failures;
+    const bool deferred = recyclingDeferred;
+    const bool changed = !statsPublished ||
+        used != publishedUsedPages ||
+        high != publishedHighWaterPages ||
+        retired != publishedRetiredPages ||
+        fail != publishedFailures ||
+        deferred != publishedDeferred;
+    if (changed) {
+        publishedUsedPages = used;
+        publishedHighWaterPages = high;
+        publishedRetiredPages = retired;
+        publishedFailures = fail;
+        publishedDeferred = deferred;
+        statsPublished = true;
+    }
+    IOSimpleLockUnlock(lock);
+    if (!changed)
+        return;
+    owner->setProperty("ItlwmDMAUsedBytes", used * PageSize, 32);
+    owner->setProperty("ItlwmDMAHighWaterBytes", high * PageSize, 32);
+    owner->setProperty("ItlwmDMARetiredBytes", retired * PageSize, 32);
+    owner->setProperty("ItlwmDMAFailures", fail, 32);
+    owner->setProperty("ItlwmDMADeferred", deferred ? kOSBooleanTrue : kOSBooleanFalse);
 }
 
 void ItlDmaArena::destroy()

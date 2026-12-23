@@ -38,6 +38,7 @@ bodies = "\n".join([
     static("static uint32_t &awdlBaAsks(ItlAWDL::PeerSlot &p)"),
     method("bool ItlIwx::\nawdlBaAskPass("),
     method("bool ItlIwx::\nawdlCoexBaTxPeer("),
+    static("static inline bool awdlCoexLlwTrafficActive(uint64_t nowUS)"),
     static("static bool awdlPeerGateClosed(ItlAWDL::PeerSlot &p, uint64_t now)"),
     method("void ItlIwx::\nawdlCoexPeerPauseStep("),
 ])
@@ -104,6 +105,9 @@ static struct { void noteEvent(uint64_t, char, uint8_t) {} } awdlSlotDiagState;
 static uint32_t awdlPeerTxQueues, awdlPeerGateHolds, awdlPeerGateForced, awdlPeerPauses, awdlCoexPauseResumeFailures,
     awdlCoexResumeRetirements;
 static bool awdlCoexBaPeerPauseEnabled = true, awdlCoexMovePending, awdlCoexTxHalted, awdlCoexGate = true;
+static bool awdlCoexRtGate;
+static volatile uint64_t awdlCoexLlwUntilUS;
+static uint32_t awdlCoexRtGateBypass, awdlTlcSlot0Rate;
 // Step 2b (-itlschedsecondtx) is off here: no peer is ever on a visited second channel.
 static uint32_t awdlSchedSecondPeerHere;
 static bool awdlSchedSecondPeerThere(ieee80211com *, const ItlAWDL::PeerSchedule &, uint64_t) { return false; }
@@ -113,7 +117,7 @@ static int awdlCoexBaGen = 7;
 static unsigned awdlCoexChannel = 149;
 constexpr uint64_t kAwdlGateAwWindowUS = 4000, kAwdlGateAwakeUS = 100000;
 static int awdlCoexBaFailedGen = -1, awdlCoexBaTxResetting = -1;
-static bool awdlCoexAdded = true, awdlCoexBaFilterOff, awdlCoexBaTxEnabled = true;
+static bool awdlCoexAdded = true, awdlCoexBaFilterOff, awdlCoexBaTxEnabled = true, awdlUnassoc = false;
 static uint32_t awdlCoexToken = 5, awdlCoexBaStatus, awdlCoexBaSessions, awdlCoexBaAnswers, awdlCoexBaAnswerErrors,
     awdlCoexBaOtherPeer, awdlCoexBaRxIdleTeardowns, awdlCoexBaDelbasSent, awdlCoexDelbaForced, awdlCoexDelbaConfirmed,
     awdlCoexDelbaRxTidRemoved, awdlCoexRateWindowOK, awdlCoexRateWindowFailed, awdlCoexBaRxDeclined, awdlCoexBaRxCancelled,
@@ -195,7 +199,9 @@ public:
         return 0;
     }
     int iwx_flush_sta_tids(iwx_softc *, int, int) { return 0; }
+    static constexpr int IWX_QID_MGMT = 2;
     void iwx_reset_tx_ring(iwx_softc *, iwx_tx_ring *) {}
+    void iwx_free_tx_ring(iwx_softc *, iwx_tx_ring *) {}
     int awdlCoexMacSend(iwx_softc *, uint32_t) { return 0; }
     bool awdlCoexSendMgmt(iwx_softc *, const uint8_t *frame, size_t length, uint8_t) {
         if (sent.size() < sizeof(sentFor))
@@ -483,6 +489,18 @@ int main() {
         awdlCoexGate = false;
         assert(!awdlPeerGateClosed(d, clockUS));                            // -itlawdlcoexnogate
         awdlCoexGate = true;
+        // -itlawdlrtgate: off by default, idle llw0 keeps gate closed, active llw0 lease bypasses gate.
+        awdlCoexRtGateBypass = 0;
+        awdlCoexRtGate = false;
+        awdlCoexLlwUntilUS = clockUS + 5000000ULL;
+        assert(awdlPeerGateClosed(d, clockUS) && awdlCoexRtGateBypass == 0);
+        awdlCoexRtGate = true;
+        awdlCoexLlwUntilUS = 0;
+        assert(awdlPeerGateClosed(d, clockUS) && awdlCoexRtGateBypass == 0);
+        awdlCoexLlwUntilUS = clockUS + 5000000ULL;
+        assert(!awdlPeerGateClosed(d, clockUS) && awdlCoexRtGateBypass == 1);
+        awdlCoexRtGate = false;
+        awdlCoexLlwUntilUS = 0;
         d.scheduleToken = awdlCoexToken + 1;                                // a schedule from another listener
         assert(!awdlPeerGateClosed(d, clockUS));
         hardware.txq[6].queued = 0;

@@ -40,6 +40,31 @@ int main() {
     put(raw, 0x34, 2); assert(decode(raw.data(), 0x48, request) && !ssidMask(request));
     put(raw, 0x34, 1); put(raw, 0x10, 0);
     assert(decode(raw.data(), 0x48, request) && ssidMask(request) == 1); // wildcard probe
+    // Ventura Instant Hotspot: scan_type=1 (ACTIVE), singleLength=0, SSID list at +0x1314
+    // with IO80211.framework's trailing zeroed wildcard entry (names = N + 1) and 0x1550 buffer.
+    std::vector<uint8_t> ventura(VenturaSize);
+    put(ventura, 0, 1); put(ventura, 0x34, 1);
+    put(ventura, ListCountOffset, 2); // 1 SSID + 1 zeroed wildcard slot
+    put(ventura, ListOffset, 1); put(ventura, ListOffset + 4, 6);
+    memcpy(&ventura[ListOffset + 8], "HotAP!", 6);
+    assert(decode(ventura.data(), ventura.size(), request) && request.active && request.count == 1);
+    assert(request.ssids[0].length == 6 && memcmp(request.ssids[0].bytes, "HotAP!", 6) == 0);
+    // Empty SSID list with only the trailing wildcard slot -> broadcast active scan (count == 0).
+    std::fill(ventura.begin() + ListOffset, ventura.end(), 0);
+    put(ventura, ListCountOffset, 1);
+    assert(decode(ventura.data(), ventura.size(), request) && request.active && request.count == 0);
+    // Malformed entry (version=0 with non-zero length) must still be rejected.
+    put(ventura, ListOffset + 4, 3);
+    assert(!decode(ventura.data(), ventura.size(), request));
+    // Type 9 with only wildcard entries (zero named SSIDs) must still be rejected.
+    put(raw, 0x34, 9); put(raw, ListCountOffset, 1);
+    std::fill(raw.begin() + ListOffset, raw.begin() + ListOffset + ListStride, 0);
+    assert(!decode(raw.data(), raw.size(), request));
+    put(raw, 0x34, 1);
+    put(raw, ListCountOffset, 11);
+    assert(!decode(raw.data(), raw.size(), request));
+    put(raw, ListCountOffset, 0);
+    assert(decode(raw.data(), raw.size(), request) && request.active && request.count == 0);
     // The inherited declaration holds 128 channels; the native allocation holds 400.
     put(raw, 0x44, 400);
     put(raw, 0x48 + 399 * 12 + 4, 149);

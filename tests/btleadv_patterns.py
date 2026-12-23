@@ -4,6 +4,7 @@
 Default: the Tahoe 26.7.1 set against this Mac's /usr/sbin/bluetoothd.
   --set 2672 --binary <path>          the single 26.7.2 extendedConnection pattern against a 26.7.2 bluetoothd
   --set 2673 --binary <path>          the Tahoe 26.7.3 set against a 26.7.3 bluetoothd
+  --set 2674 --binary <path>          26.7.4 25G429: 26.7.3's sites, with two patterns of its own
   --target sequoia --binary <path>   the Sequoia set against a 15.8, 15.8.2 or 15.8.3 bluetoothd
   --target ventura --binary <path>   the Ventura set against a 13.7.8 (22H730) bluetoothd
 For Tahoe it also checks that the other Tahoe set matches nothing in the binary.
@@ -17,7 +18,7 @@ root=Path(__file__).resolve().parents[1]
 parser=argparse.ArgumentParser()
 parser.add_argument('--target',choices=('tahoe','sequoia','sonoma','ventura'),default='tahoe')
 parser.add_argument('--binary',type=Path,default=Path('/usr/sbin/bluetoothd'))
-parser.add_argument('--set',choices=('2671','2672','2673'),default='2671',help='Tahoe only: which build set to check')
+parser.add_argument('--set',choices=('2671','2672','2673','2674'),default='2671',help='Tahoe only: which build set to check')
 args=parser.parse_args()
 whole=(root/'BTLEAdvFixup/BTLEAdvPatches.hpp').read_text()
 body=whole.split('#if !defined(BTLEADV_SEQUOIA) && !defined(BTLEADV_SONOMA) && !defined(BTLEADV_VENTURA)',1)[1]
@@ -27,7 +28,11 @@ ventura,sonoma=rest.split('\n#else\n',1)
 source={'tahoe':tahoe,'sequoia':sequoia,'sonoma':sonoma,'ventura':ventura}[args.target]
 suffix='' if args.target!='tahoe' or args.set=='2671' else args.set
 other='2673' if args.target=='tahoe' and args.set=='2671' else ''
+# 26.7.4 (25G429) shares 26.7.3's advertising and scanning sites, so only its own two must not match elsewhere.
+own2674=('randomAddress','extendedConnection')
 def table(name, sfx=None):
+    if sfx is None and suffix=='2674' and not name.startswith(own2674):
+        sfx='2673'
     name=name.replace('Find','Find'+(suffix if sfx is None else sfx)).replace('Replace','Replace'+(suffix if sfx is None else sfx))
     body=re.search(r'%s\[\] = \{(.*?)\};'%name,source,re.S).group(1)
     return bytes(int(x,16) for x in re.findall(r'0x[0-9a-f]{2}',body))
@@ -108,6 +113,9 @@ if args.target=='tahoe':
     for name in ('advertising','scanning','randomAddress','extendedConnection'):
         for kind in ('Find','Replace'):
             assert binary.count(table(name+kind, other))==0, ('other set matches', name, kind)
+    for name in own2674:
+        for kind in ('Find','Replace'):
+            assert binary.count(table(name+kind,'2673' if args.set=='2674' else '2674'))==0, ('26.7.3/26.7.4 set matches', name, kind)
 if args.set!='2672':
     #: the extended-scan Filter_Duplicates site, one pattern per build set.
     find,replace=table('dupFilterFind',''),table('dupFilterReplace','')

@@ -1932,13 +1932,18 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
         DPRINTF(("vhtopmode ie too short, got %d, expected %lu\n", vhtopmode[1], sizeof(struct ieee80211_ie_vht_operation) - 2));
         vhtopmode = NULL;
     }
+#ifndef AIRPORT_WCL
+    const int native_scan = ic->ic_native_scan_active ? 1 : 0;
+#else
+    const int native_scan = 0;
+#endif
     if (
 #if IEEE80211_CHAN_MAX < 255
         chan > IEEE80211_CHAN_MAX ||
 #endif
         (isclr(ic->ic_chan_active, chan) &&
          ((ic->ic_caps & IEEE80211_C_SCANALL) == 0 ||
-          (ic->ic_flags & IEEE80211_F_BGSCAN) == 0))) {
+          ((ic->ic_flags & IEEE80211_F_BGSCAN) == 0 && !native_scan)))) {
         DPRINTF(("ignore %s with invalid channel %u\n",
                  isprobe ? "probe response" : "beacon", chan));
         ic->ic_stats.is_rx_badchan++;
@@ -2157,14 +2162,23 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
     
 
     if (ic->ic_state == IEEE80211_S_SCAN ||
-        (ic->ic_flags & IEEE80211_F_BGSCAN)) {
+        (ic->ic_flags & IEEE80211_F_BGSCAN) ||
+        native_scan) {
         struct ieee80211_rsnparams rsn, wpa;
         int preserve_rsnxe;
         
         // Elements start after the 8-byte timestamp, 2-byte interval and 2-byte capabilities. The non-WCL
         // form had a stray + 1 and saved one byte past the frame (audit NX01).
-        uint32_t tlv_len = (mtod(m, u_int8_t *) + mbuf_len(m)) - (u_int8_t *)&wh[1] - 8 - 2 - 2;
-        ieee80211_save_ie_tlv(((u_int8_t *)&wh[1]) + 8 + 2 + 2, &ni->ni_rsnie_tlv, &ni->ni_rsnie_tlv_len, tlv_len);
+        // Do not overwrite a hidden AP's probe-response IEs (which carry the real SSID) with a later
+        // hidden beacon (empty or NUL-filled SSID) during the same scan.
+        const int keep_hidden_probe_tlv = !isprobe &&
+            (ssid[1] == 0 || ssid[2] == '\0') &&
+            ni->ni_esslen > 0 && ni->ni_essid[0] != '\0' &&
+            ni->ni_rsnie_tlv != NULL && ni->ni_rsnie_tlv_len > 0;
+        if (!keep_hidden_probe_tlv) {
+            uint32_t tlv_len = (mtod(m, u_int8_t *) + mbuf_len(m)) - (u_int8_t *)&wh[1] - 8 - 2 - 2;
+            ieee80211_save_ie_tlv(((u_int8_t *)&wh[1]) + 8 + 2 + 2, &ni->ni_rsnie_tlv, &ni->ni_rsnie_tlv_len, tlv_len);
+        }
         ni->ni_rsnprotos = IEEE80211_PROTO_NONE;
         ni->ni_supported_rsnprotos = IEEE80211_PROTO_NONE;
         ni->ni_rsnakms = 0;

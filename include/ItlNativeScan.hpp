@@ -8,6 +8,7 @@ namespace ItlNativeScan {
 constexpr size_t ListCountOffset = 0x1314;
 constexpr size_t ListOffset = 0x1318;
 constexpr size_t ListStride = 0x38;
+constexpr size_t VenturaSize = 0x1550;
 constexpr size_t NativeSize = 0x1590;
 struct Ssid { uint8_t length; uint8_t bytes[32]; };
 struct Request {
@@ -20,9 +21,11 @@ struct Request {
 inline uint32_t read32(const uint8_t *p) {
     return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
 }
-// IO80211ScanManager::startScan (23J631, 0x1595a7) forwards the original
-// apple80211_scan_data. Its validator reads count at +0x1314 (0x158f25).
+// IO80211ScanManager::startScan (23J631, 0x1595a7; 22H730, 0x1550 bytes) forwards the
+// original apple80211_scan_data. Its validator reads count at +0x1314 (0x158f25).
 // These are NOT the WCL request offsets. A list entry is 0x38 bytes.
+// IO80211.framework's __getScanData appends a zeroed wildcard slot (version=0, len=0)
+// and stores N+1 at +0x1314, so an N-SSID list has N valid entries plus a trailing empty slot.
 inline bool decode(const void *buffer, size_t length, Request &out) {
     if (!buffer || length < 0x48) return false;
     const auto *p = static_cast<const uint8_t *>(buffer);
@@ -34,22 +37,37 @@ inline bool decode(const void *buffer, size_t length, Request &out) {
     Request candidate = {};
     candidate.active = type != 2 && type != 3;
     candidate.restricted = count != 0;
+    auto decodeList = [&](uint32_t names) -> bool {
+        if (names > 10) return false;
+        uint8_t outCount = 0;
+        for (uint32_t i = 0; i < names; ++i) {
+            const uint8_t *entry = p + ListOffset + size_t(i) * ListStride;
+            const uint32_t version = read32(entry);
+            const uint32_t size = read32(entry + 4);
+            if (!size && (version == 0 || version == 1))
+                continue;
+            if (version != 1 || size > 32) return false;
+            candidate.ssids[outCount].length = uint8_t(size);
+            memcpy(candidate.ssids[outCount].bytes, entry + 8, size);
+            ++outCount;
+        }
+        candidate.count = outCount;
+        return true;
+    };
     if (type == 9) {
         if (length < NativeSize) return false;
         const uint32_t names = read32(p + ListCountOffset);
-        if (!names || names > 10) return false;
-        for (uint32_t i = 0; i < names; ++i) {
-            const uint8_t *entry = p + ListOffset + size_t(i) * ListStride;
-            const uint32_t size = read32(entry + 4);
-            if (read32(entry) != 1 || !size || size > 32) return false;
-            candidate.ssids[i].length = uint8_t(size);
-            memcpy(candidate.ssids[i].bytes, entry + 8, size);
-        }
-        candidate.count = uint8_t(names);
+        if (!names || !decodeList(names) || !candidate.count) return false;
     } else if (singleLength) {
         candidate.count = 1;
         candidate.ssids[0].length = uint8_t(singleLength);
         memcpy(candidate.ssids[0].bytes, p + 0x14, singleLength);
+    } else if (candidate.active && length >= VenturaSize) {
+        // Ventura 22H730 (0x1550 bytes) and Sonoma airportd Instant Hotspot scans pass
+        // scan_type=1 (ACTIVE) with singleLength=0 and the target SSID(s) + trailing
+        // zeroed wildcard slot in the list at +0x1314.
+        const uint32_t names = read32(p + ListCountOffset);
+        if (names && !decodeList(names)) return false;
     }
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t *entry = p + 0x48 + size_t(i) * 12;

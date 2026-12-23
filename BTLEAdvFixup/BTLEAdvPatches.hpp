@@ -99,6 +99,15 @@ static const uint8_t extendedConnectionReplace2672[] = {
     0xbf,0x01,0x00,0x00,0x00,0x90,0x90, 0xe8,0x1f,0x3a,0xd1,0xff,
     0x48,0x8d,0x05,0xf9,0x19,0x64,0x00, 0x4c,0x8b,0x20 };
 static_assert(sizeof(extendedConnectionFind2672) == sizeof(extendedConnectionReplace2672), "patch size");
+// macOS 26.7.4 (25G429), from the installed system binary (SHA-256 82455f9f...). Its advertising, scanning, duplicate
+// filter and advertising-set sites are byte-identical to 26.7.3's and are covered by those patterns. The two below are
+// the same code as 26.7.3 with other call displacements (file offsets 0x51168e and 0x5112bc), each once in the binary.
+static const uint8_t randomAddressFind2674[] = { 0x83,0xb8,0x34,0x03,0x00,0x00,0x03,0x77,0x2a,0x31,0xff,0xe8,0xe2,0x6a,0xce,0xff };
+static const uint8_t randomAddressReplace2674[] = { 0x83,0xb8,0x34,0x03,0x00,0x00,0x03,0x77,0x2a,0x90,0x90,0x90,0x90,0x90,0x90,0x90 };
+static const uint8_t extendedConnectionFind2674[] = { 0x0f,0xb6,0xbd,0x5e,0xff,0xff,0xff,0xe8,0x6f,0x9d,0xcf,0xff };
+static const uint8_t extendedConnectionReplace2674[] = { 0xbf,0x01,0x00,0x00,0x00,0x90,0x90,0xe8,0x6f,0x9d,0xcf,0xff };
+static_assert(sizeof(randomAddressFind2674) == sizeof(randomAddressReplace2674), "patch size");
+static_assert(sizeof(extendedConnectionFind2674) == sizeof(extendedConnectionReplace2674), "patch size");
 // How many advertising sets bluetoothd uses (maxAdvHandles, copied into gNumOfAdvHandles) comes from a controller
 // query that returns 0 for chipset 0 (26.7.1: 0x100357a9c, "test r14d,r14d; je" on the chipset at +0x334). A fresh
 // bluetoothd sets up its stack while the chipset still reads 1, so it gets 4 sets. It marks the Intel controller as
@@ -530,6 +539,8 @@ static const Patch kPatches[] = {
     BTLEADV_PATCH(extendedConnectionFind2673, extendedConnectionReplace2673, false),
     BTLEADV_PATCH(scanningFind2673, scanningReplace2673, true),
     BTLEADV_PATCH(extendedConnectionFind2672, extendedConnectionReplace2672, false),
+    BTLEADV_PATCH(randomAddressFind2674, randomAddressReplace2674, false),
+    BTLEADV_PATCH(extendedConnectionFind2674, extendedConnectionReplace2674, false),
     Patch{localKeysFind, localKeysReplace, sizeof(localKeysFind), false, false, true},   // every Tahoe build
     BTLEADV_IRK(irkAddFind2671, irkAddReplace2671),
     BTLEADV_IRK(irkRemoveFind2671, irkRemoveReplace2671),

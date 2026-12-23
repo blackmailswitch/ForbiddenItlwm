@@ -22,7 +22,7 @@ enum { IWX_FLAG_SCANNING = 1, IWX_FLAG_BGSCAN = 2, IWX_FLAG_SHUTDOWN = 4, IFF_RU
        IEEE80211_CHAN_MAX = 255, IWX_LONG_GROUP = 1, IWX_SCAN_ABORT_UMAC = 2 };
 struct Channel { int ic_flags; };
 struct Interface { int if_flags; };
-struct ieee80211com { int ic_state; Interface ic_if; Channel ic_channels[256]; };
+struct ieee80211com { int ic_state; Interface ic_if; Channel ic_channels[256]; bool ic_native_scan_active; };
 struct iwx_softc { ieee80211com sc_ic; int sc_flags; int sc_generation; };
 struct iwx_umac_scan_abort { uint32_t uid, flags; };
 static uint32_t htole32(uint32_t v) { return v; }
@@ -72,27 +72,31 @@ int main() {
     req.ssids[0].length = 3; req.ssids[0].bytes[0] = 'a'; req.ssids[0].bytes[2] = 'b';
     ItlIwx unassociated;
     assert(unassociated.startNativeScan(req) == kIOReturnSuccess && unassociated.starts == 1);
+    assert(unassociated.com.sc_ic.ic_native_scan_active);
     assert(unassociated.background == 0 && unassociated.nativeScan.request.ssids[0].bytes[1] == 0);
     assert(unassociated.startNativeScan(req) == kIOReturnBusy);
     assert(unassociated.pollNativeScan(false) == kIOReturnBusy);
     const uint32_t first = unassociated.nativeScan.uid;
     assert(unassociated.pollNativeScan(true) == kIOReturnAborted);
+    assert(!unassociated.com.sc_ic.ic_native_scan_active);
     assert(unassociated.aborts == 1 && unassociated.abortedUid == first);
     assert(unassociated.startNativeScan(req) == kIOReturnBusy); // terminal event still outstanding
     unassociated.nativeScan.reset(1); unassociated.com.sc_flags = 0;
     assert(unassociated.startNativeScan(req) == kIOReturnSuccess && !unassociated.nativeScan.owns(first));
     ItlIwx associated; associated.com.sc_ic.ic_state = IEEE80211_S_RUN;
     assert(associated.startNativeScan(req) == kIOReturnSuccess && associated.background == 1);
+    assert(associated.com.sc_ic.ic_native_scan_active);
     ItlIwx queued; queued.nativeNormalScanInFlight = true;
-    assert(queued.startNativeScan(req) == kIOReturnSuccess && queued.starts == 0);
+    assert(queued.startNativeScan(req) == kIOReturnSuccess && queued.starts == 0 && !queued.com.sc_ic.ic_native_scan_active);
     assert(queued.pollNativeScan(false) == kIOReturnBusy && queued.starts == 0);
     queued.nativeNormalScanInFlight = false;
-    assert(queued.pollNativeScan(false) == kIOReturnBusy && queued.starts == 1);
+    assert(queued.pollNativeScan(false) == kIOReturnBusy && queued.starts == 1 && queued.com.sc_ic.ic_native_scan_active);
     ItlIwx timeout; timeout.nativeNormalScanInFlight = true;
     assert(timeout.startNativeScan(req) == kIOReturnSuccess);
     assert(timeout.pollNativeScan(true) == kIOReturnAborted && timeout.aborts == 0 && !timeout.nativeScan.busy());
     ItlIwx failed; failed.error = EIO;
     assert(failed.startNativeScan(req) == kIOReturnError && !failed.nativeScan.busy() && failed.com.sc_flags == 0);
+    assert(!failed.com.sc_ic.ic_native_scan_active);
     ItlIwx reset;
     reset.duringSend = [&] { ++reset.com.sc_generation; reset.nativeScan.reset(1); reset.nativeScanSubmitting = false; };
     assert(reset.startNativeScan(req) == kIOReturnError && !reset.nativeScan.busy());
@@ -130,6 +134,22 @@ static void checkNativeCallbackBuffer() {
 }
 '''.replace('CALLBACK_DECODE', call)
 program = program.replace('int main() {', callback_fixture + '\nint main() {\n    checkNativeCallbackBuffer();')
+# Regression: non-WCL native directed scans while associated must pass
+# beacons/probe responses past the ch6/coex filter and save their IEs/RSN
+# in net80211 without letting a hidden beacon clobber a probe response's IEs.
+assert '|| ic->ic_native_scan_active' in source, 'iwx RX scanResult must admit non-WCL nativeScan frames'
+net_in = (root / 'itl80211/openbsd/net80211/ieee80211_input.c').read_text()
+assert 'ic->ic_native_scan_active' in net_in, 'ieee80211_recv_probe_resp must honour ic_native_scan_active'
+assert 'keep_hidden_probe_tlv' in net_in, 'hidden beacon must not overwrite probe-response ni_rsnie_tlv'
+ventura_ioctl = (root / 'ForbiddenItlwm/AirportVenturaIOCTL.cpp').read_text()
+assert 'case 293:' in ventura_ioctl and 'setCOMPANION_SKYWALK_IF_CREATE' in ventura_ioctl, 'Ventura must route ioctl 293 for llw0'
+assert 'case 344:' in ventura_ioctl and 'setLLW_PARAMS' in ventura_ioctl and 'getLLW_PARAMS' in ventura_ioctl, 'Ventura must route ioctl 344 for LLW_PARAMS'
+assert 'case 207:' in ventura_ioctl and 'case 379:' in ventura_ioctl and 'getCHANNELS_INFO' in ventura_ioctl, 'Ventura must route ioctls 207/379 for CHANNELS_INFO'
+assert 'ItlChannelsInfo::appendChannel' in callback, 'Non-WCL Skywalk interface must populate NativeChannelInfo for getCHANNELS_INFO'
+assert 'case 129:' in ventura_ioctl and 'getAWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE' in ventura_ioctl, 'Ventura AWDL gets must stay routed'
+v2_src = (root / 'ForbiddenItlwm/AirportItlwmV2.cpp').read_text()
+llw_init = v2_src[v2_src.index('ItlLLWInterface::initializeNetwork'):v2_src.index('void ItlAWDLInterface::destroyCompanionLLW')]
+assert 'defined(ITL_VENTURA)' in llw_init, 'ItlLLWInterface must use packet poolType=1 on Ventura'
 with tempfile.TemporaryDirectory(prefix='native-scan-driver-') as directory:
     p = Path(directory)
     (p / 'test.cpp').write_text(program)

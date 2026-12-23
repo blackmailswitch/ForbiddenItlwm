@@ -78,9 +78,11 @@ Before calling a change done, check:
   handler, else the controller's, with the same size check.
 - IO80211Family's own AWDL requests (`apple80211VirtualRequest`): `ItlAWDLInterface`'s handler, else the
   controller's (CARD_CAPABILITIES), else unsupported. Sonoma's `apple80211RouteInternal` and its
-  `gInternalGet/SetHandlerTable` route in this same order. The requests with no AWDL or controller handler
-  (CHANNELS_INFO, COUNTRY_CHANNELS_INFO, FORCED_ROAM_CONFIG, ranging and a few more) only reach
-  `IO80211InfraProtocol` on Sonoma, so they are unsupported for awdl0 there too.
+  `gInternalGet/SetHandlerTable` route in this same order. From 0.8.0-alpha.1, `CHANNELS_INFO` (207) and
+  `COUNTRY_CHANNELS_INFO` (379) are implemented on non-WCL builds and routed to the station interface's
+  `getCHANNELS_INFO`, and `COMPANION_SKYWALK_IF_CREATE` (293) is routed for `llw0` (Continuity Camera, using packet
+  pool type 1), along with 12 AWDL get handlers and ioctl 344. The remaining requests with no AWDL or controller
+  handler (FORCED_ROAM_CONFIG, ranging and a few more) stay unsupported for awdl0, as on Sonoma.
 
 These requests carry no length, and some callers leave the length field unset. Their buffers go to the handler as
 they are, as on Sonoma. Evidence: each of the 61 call sites in 22H730 was compared with the same function in Sonoma
@@ -124,7 +126,7 @@ plugin only on Ventura. `tests/btleadv_patterns.py --target ventura`, `tests/btl
 Ventura variants (the same layouts, built through other registers), and it counts IO80211VirtualInterface's 640 slots,
 as the driver's build guard does. `tools/compat/check_compat.sh` accepts 22H730 as experimental and counts the
 Ventura bluetoothd set. Against 22H730's kernel collection and bluetoothd, check-my-mac reports every check passing and
-all 1214 imports of the Ventura kext present. Its output on Tahoe, Sequoia and Sonoma builds is unchanged.
+every import of the Ventura kext present. Its output on Tahoe, Sequoia and Sonoma builds is unchanged.
 
 ## Status
 
@@ -132,11 +134,12 @@ Tested on the project's hackintosh (Ventura on a USB hard disk, with the iPhone 
 
 Station Wi-Fi: works.
 
-AirDrop: the Mac and the iPhone see each other, in both directions. Sends don't work yet in either direction.
-Ventura's IO80211 never marks the iPhone as a routable peer, so it doesn't post the peer to `wifip2pd`, holds the
-Mac's unicast traffic and the TCP connection times out on both sides. The routability code is the same on Sonoma and
-Tahoe, so something the driver passes it on Ventura differs; which input is not known yet.
+AirDrop: works in both directions from 0.8.0-alpha.1 (answering Ventura's AWDL get ioctls and `CHANNELS_INFO` /
+`COUNTRY_CHANNELS_INFO` lets Ventura's IO80211 mark the iPhone as a routable peer and compose valid channel
+sequences).
 
-Instant Hotspot: the iPhone is listed, but joining it fails. Not investigated yet.
+Continuity Camera: works from 0.8.0-alpha.1 (`llw0`, ioctl 293, packet pool type 1).
+
+Instant Hotspot: the iPhone is listed and completes WPA2 association, but still drops shortly after joining.
 
 BTLEAdvFixup: works, with no `bluetoothd` restarts. Use it instead of IntelBTPatcher on Ventura.

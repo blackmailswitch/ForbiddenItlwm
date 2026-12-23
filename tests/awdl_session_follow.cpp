@@ -160,6 +160,11 @@ int main() {
         uint8_t wrap[16] = {0, 0, 6, 149, 149, 149, 149, 149, 149, 149, 149, 149, 149, 149, 149, 0};
         assert(extendListenerPlan(wrap, 149, 36, false) == 2);
         assert(wrap[15] == 149 && wrap[0] == 149 && wrap[1] == 0 && wrap[2] == 6);
+
+        // Unassociated (station == 0): no AP beacon airtime needed, so all trailing 0s extend (still respects Ch 6).
+        uint8_t unassoc[16] = {149, 149, 149, 0, 0, 0, 0, 0, 6, 149, 149, 0, 0, 0, 0, 0};
+        assert(extendListenerPlan(unassoc, 149, 0, false) == 10);
+        assert(unassoc[7] == 149 && unassoc[8] == 6 && unassoc[15] == 149);
     }
     printf("ch6 station guard and scan-safe AW extension: passed\n");
     return 0;

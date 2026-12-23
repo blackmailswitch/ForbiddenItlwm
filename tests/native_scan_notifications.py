@@ -14,7 +14,7 @@ program=r'''
 #include <cerrno>
 using ItlNativeScan::State;
 enum { IWX_SCAN_OFFLOAD_COMPLETED=1,IWX_FLAG_SCANNING=1,IWX_FLAG_BGSCAN=2,IEEE80211_F_BGSCAN=4 };
-struct Sc { struct { unsigned ic_flags=0; } sc_ic; unsigned sc_flags=0;
+struct Sc { struct { unsigned ic_flags=0; bool ic_native_scan_active=false; } sc_ic; unsigned sc_flags=0;
     int ns_nstate=0,ns_arg=0; void *sc_nswq=nullptr; int newstate_task=0; };
 struct Notif { uint32_t uid; unsigned status; };
 struct Gate { void commandWakeup(void *) {} };
@@ -37,13 +37,13 @@ public:
 };
 int main(){
     ItlNativeScan::Request r={}; Driver d;
-    const uint32_t uid=d.nativeScan.begin(r); d.nativeScan.submitted=true;
+    const uint32_t uid=d.nativeScan.begin(r); d.nativeScan.submitted=true; d.com.sc_ic.ic_native_scan_active=true;
     d.com.sc_flags=IWX_FLAG_SCANNING;
-    Notif n{uid,1}; d.complete(false,&n); assert(d.nativeScan.pending);
-    n.uid=uid+256; d.complete(true,&n); assert(d.nativeScan.pending);
-    n.uid=0; d.complete(true,&n); assert(d.nativeScan.pending && d.com.sc_flags==IWX_FLAG_SCANNING);
+    Notif n{uid,1}; d.complete(false,&n); assert(d.nativeScan.pending && d.com.sc_ic.ic_native_scan_active);
+    n.uid=uid+256; d.complete(true,&n); assert(d.nativeScan.pending && d.com.sc_ic.ic_native_scan_active);
+    n.uid=0; d.complete(true,&n); assert(d.nativeScan.pending && d.com.sc_flags==IWX_FLAG_SCANNING && d.com.sc_ic.ic_native_scan_active);
     n.uid=uid; assert(!d.iteration(true,&n) && d.nativeScan.pending);
-    d.complete(true,&n); assert(!d.nativeScan.pending && !d.nativeScan.submitted && d.com.sc_flags==0 && !d.nativeScan.result);
+    d.complete(true,&n); assert(!d.nativeScan.pending && !d.nativeScan.submitted && !d.com.sc_ic.ic_native_scan_active && d.com.sc_flags==0 && !d.nativeScan.result);
     d.nativeScan.begin(r); d.nativeScan.submitted=true;
     d.complete(true,&n); assert(d.nativeScan.pending); // prior transaction must not complete this one
     n.uid=d.nativeScan.uid; d.nativeScan.cancel(ETIMEDOUT);

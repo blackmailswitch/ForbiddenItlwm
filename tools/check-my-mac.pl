@@ -35,6 +35,8 @@ our @KNOWN = (
     ['tahoe', 'randomAddress', 'randomAddressFind2673', '83b83403000003772a31ffe81e6cceff', '83b83403000003772a90909090909090'],
     ['tahoe', 'extendedConnection', 'extendedConnectionFind2673', '0fb6bd5effffffe8ab9ecfff', 'bf010000009090e8ab9ecfff'],
     ['tahoe', 'extendedConnection', 'extendedConnectionFind2672', '0fb6f8410fb6f4e886a0cfff0fb6bd76ffffffe81f3ad1ff488d05f91964004c8b20', '0fb6f8410fb6f4e886a0cfffbf010000009090e81f3ad1ff488d05f91964004c8b20'],
+    ['tahoe', 'randomAddress', 'randomAddressFind2674', '83b83403000003772a31ffe8e26aceff', '83b83403000003772a90909090909090'],
+    ['tahoe', 'extendedConnection', 'extendedConnectionFind2674', '0fb6bd5effffffe86f9dcfff', 'bf010000009090e86f9dcfff'],
     ['tahoe', 'advertisingSets', 'advertisingSetsFind', 'a80000000405e98e0100004585f6746ae815c20300488b084889c7ff9188010000', 'a80000000405e98e0100004585f69090e815c20300488b084889c7ff9188010000'],
     ['tahoe', 'localKeys', 'localKeysFind', '488d75b1410fb6cf488d7dac4c89e2e8f2d4ffff', '488d75b131c99090488d7dac4c89e2e8f2d4ffff'],
     ['tahoe', 'irkAdd', 'irkAddFind2671', '488b052e2f94004885c07413', '488d050829fcff4885c07413'],

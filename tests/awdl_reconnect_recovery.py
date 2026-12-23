@@ -46,7 +46,8 @@ class AWDLReconnectRecoveryTests(unittest.TestCase):
                          "transition-run", "transition-run-stop-failure", "transition-deauth-failure",
                          "transition-run-stop-restart", "transition-deauth-restart",
                          "transition-run-stop-owner",
-                         "transition-run-stop-shutdown", "transition-deauth-shutdown"):
+                         "transition-run-stop-shutdown", "transition-deauth-shutdown",
+                         "scan-auth-teardown"):
                 with self.subTest(case=case):
                     result = subprocess.run([str(output), case], capture_output=True, text=True, timeout=10)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

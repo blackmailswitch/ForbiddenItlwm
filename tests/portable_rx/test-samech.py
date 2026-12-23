@@ -38,8 +38,9 @@ static unsigned ieee80211_chan2ieee(ieee80211com*,const ieee80211_channel *p){re
 struct iwx_mac_ctx_cmd { uint32_t id_and_color,action,mac_type,tsf_id; uint8_t node_addr[6],bssid_addr[6];uint32_t cck_rates,ofdm_rates,filter_flags; struct { uint32_t is_assoc,bi,bi_reciprocal,dtim_interval,dtim_reciprocal,listen_interval,assoc_id; } sta; };
 enum { IWX_FW_CTXT_ACTION_ADD=1,IWX_FW_CTXT_ACTION_MODIFY=2,IWX_FW_CTXT_ACTION_REMOVE=3,IWX_FW_MAC_TYPE_LISTENER=4,IWX_FW_MAC_TYPE_P2P_DEVICE=6,IWX_FW_MAC_TYPE_P2P_STA=7,IWX_TSF_ID_B=1,IWX_MAC_CONTEXT_CMD=77,kAwdlCoexMacId=1,kCoexBaTxAsking=1,kCoexBaTxAgreed=2 };
 enum { IWX_MAC_FILTER_IN_PROMISC=1,IWX_MAC_FILTER_IN_CONTROL_AND_MGMT=2,IWX_MAC_FILTER_ACCEPT_GRP=4,IWX_MAC_FILTER_IN_BEACON=64,IWX_MAC_FILTER_IN_PROBE_REQUEST=4096 };
-static bool awdlCoexAddrKnown=true,awdlCoexBaFilterOff=false,awdlCoexBaTxEnabled=true,awdlCoexPromiscLive=false,awdlCoexPromiscUncertain=false;
+static bool awdlCoexAddrKnown=true,awdlCoexBaFilterOff=false,awdlCoexBaTxEnabled=true,awdlCoexPromiscLive=false,awdlCoexPromiscUncertain=false,awdlUnassoc=false;
 // -itlslotdiag is off in this harness; the MAC command only notes filter changes when it is on.
+static bool iwx_mld_api(const iwx_softc*){return false;}
 static bool awdlSlotDiag=false; static struct { void noteEvent(uint64_t,char,uint8_t){} } awdlSlotDiagState;
 static uint32_t awdlCoexToken=1;static unsigned awdlCoexFilter=3;
 static uint8_t awdlCoexAddr[6]={2,1,2,3,4,6},etherbroadcastaddr[6]={255,255,255,255,255,255};
@@ -127,9 +128,12 @@ import hashlib
 # by native_scan_notifications.py. Removing just those non-WCL blocks must leave
 # the WCL receive dispatcher exactly unchanged.
 import re
+# Meteor Lake (iwx_mld_mac.h): the firmware's refusal bit is taken off the command code and reported to the waiter, the
+# length check runs before anything reads the packet, the new context/queue/key answers are handled, and the alive,
+# PNVM and statistics notifications are checked for this firmware's versions.
 a=s.index('iwx_rx_pkt(struct');b=s.index("\nvoid ItlIwx::",a)
 wcl_dispatch=re.sub(r'#ifndef AIRPORT_WCL\n.*?#endif\n','',s[a:b],flags=re.S)
-assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='6413a7f4d3d4d89b364bdbf0b3f51bcb429c399311c0b2ffa00078a18c977589'
+assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='e83c90c4ade3deb546ae159d7ae19c47fabeec077da603c869b9ea26f59ba181'
 # iwx_rx_mpdu_mq: the next release adds only a read-only per-antenna signal tap (ITLAWDLChainRssi) after the RSSI,
 # and a read-only count of A-MSDU subframes with AWDL's BSSID inside the existing A-MSDU branch (ITLAWDLAmsduRx).
 # -itlrxdiag adds read-only counts of the frames already dropped as too short or failing hardware decryption.
@@ -183,4 +187,9 @@ a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib
 # only with the flag (one line changed; every receive check and the hand-off are unchanged).
 # The receive isolation's listener test moves into awdlCoexListenerFrame, shared with iwx_rx_mpdu_mq (same rule;
 # tests/awdl_scan_visibility.py runs it).
-a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='3e9ec82fe650681ac01234e625d0390bf0f1fa584440cfff61875ad44f5ce56a'
+# ITLAWDLTimeline: an AWDL action frame from an added peer is also counted (awdlTimelinePeerAction), for the
+# per-second timeline (a loop over the peer slots and one counter; every receive check and the hand-off are unchanged).
+# The MLD listener's link counts as hearing everything on its channel (awdlCoexHearsAll), and each unicast data frame
+# is timed for its BSSID rule (iwx_mld_awdl.h).
+# Non-WCL (Sonoma/Ventura): nativeScan sets ic_native_scan_active so directed scan beacons/probe responses pass ch6/coex isolation (WCL path unchanged).
+a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='753d0b39c6d781a4ddf478932ed04f70bb2ca25c638b2dbef926fb38e8833d05'

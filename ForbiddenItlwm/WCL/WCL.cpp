@@ -444,9 +444,16 @@ IOReturn AirportItlwmSkywalkInterface::startWCLScan(apple80211ScanRequest *reque
     // ("Event scan is in progress, aborting...", "scan aborted by another scan"). Refusing it (tmpErr)
     // broke Instant Hotspot: airportd's directed scan for the phone's network was refused ten times in a
     // row while auto-join's 38-channel scan ran, and the join gave up (2026-11-13 10:36).
-    const bool preempt = scanPending && !joinPending && ic->ic_state == IEEE80211_S_SCAN;
+    const bool scanRunning = ic->ic_state == IEEE80211_S_SCAN &&
+        (!ic->ic_awdl_unassoc_idle_scan || ic->ic_wcl_scan_in_progress);
+    const bool preempt = scanPending && !joinPending && scanRunning;
     if (!preempt && (scanPending || joinPending || (ic->ic_flags & IEEE80211_F_BGSCAN))) {
         ++(scanPending ? wclScanStats.busyPending : joinPending ? wclScanStats.busyJoin : wclScanStats.busyBgscan);
+        return kIOReturnBusy;
+    }
+    if (!joinPending && !ic->ic_wcl_join_requested && ic->ic_awdl_unassoc_idle_scan &&
+        ic->ic_state == IEEE80211_S_SCAN && ic->ic_awdl_data_busy && scan.ssidLength == 0) {
+        ++wclScanStats.busyBgscan;
         return kIOReturnBusy;
     }
     if (ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC) {
@@ -472,7 +479,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLScan(apple80211ScanRequest *reque
     scanCompleted = false;
     clearWCLScanResults();
     // The pass already under way may have gone past channels the new request needs: it completes on the next.
-    scanSkipCompletion = ic->ic_state == IEEE80211_S_SCAN &&
+    scanSkipCompletion = scanRunning &&
         (preempt || (scan.type != 2 && scan.ssidLength != 0) ||
          ic->ic_wcl_scan_ssid_length != 0 || ic->ic_des_esslen != 0);
     ic->ic_wcl_scan_requested = true;
@@ -493,7 +500,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLScan(apple80211ScanRequest *reque
             ++wclScanStats.bgscanFailed;
             return kIOReturnBusy;
         }
-    } else if (ic->ic_state != IEEE80211_S_SCAN) {
+    } else if (!scanRunning) {
         int error = ic->ic_newstate(ic, IEEE80211_S_SCAN, -1);
         if (error) {
             scanPending = false;
@@ -910,7 +917,9 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
     disassocIsVoluntary = false;
     joinTimer->setTimeoutMS(30000);
-    if (ic->ic_state != IEEE80211_S_SCAN && ic->ic_newstate(ic, IEEE80211_S_SCAN, -1)) {
+    const bool scanIdle = ic->ic_state == IEEE80211_S_SCAN &&
+        ic->ic_awdl_unassoc_idle_scan && !ic->ic_wcl_scan_in_progress;
+    if ((ic->ic_state != IEEE80211_S_SCAN || scanIdle) && ic->ic_newstate(ic, IEEE80211_S_SCAN, -1)) {
         joinPending = false;
         joinTimer->cancelTimeout();
         ic->ic_wcl_join_requested = false;
@@ -1344,6 +1353,8 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                     ++wclScanStats.doneSkipped;
                 }
                 else {
+                    if (ic->ic_awdl_unassoc_idle_scan)
+                        ic->ic_wcl_scan_requested = false;
                     scanCompleted = true;
                     scanSource->setTimeoutMS(0);
                 }

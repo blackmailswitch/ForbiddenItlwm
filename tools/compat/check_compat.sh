@@ -63,6 +63,9 @@ elif [ "$OS_BUILD" = "25G422" ]; then
 elif [ "$OS_BUILD" = "25G424" ]; then
     pass "macOS $OS_VER ($OS_BUILD): on the list from 0.7.0-beta.4, from a user's check-my-mac report;"
     warn "0.7.0-beta.3 and older keep AirDrop off here unless -itlawdlanybuild is set."
+elif [ "$OS_BUILD" = "25G429" ]; then
+    pass "macOS $OS_VER ($OS_BUILD): on the list from 0.8.0-alpha.1 (PR #176), verified on hardware;"
+    warn "0.7.0-beta.4 and older keep AirDrop off here and lack 25G429's BTLEAdvFixup patterns."
 elif [ "$OS_BUILD" = "25G416" ]; then
     pass "macOS $OS_VER ($OS_BUILD): on the list from 0.7.0-beta.3, from a user's check-my-mac report;"
     warn "0.7.0-beta.2 and older keep AirDrop off here unless -itlawdlanybuild is set."
@@ -104,10 +107,10 @@ elif [ "${OS_MAJOR:-0}" = "14" ]; then
         warn "(normal Wi-Fi may still work). Updating to 14.8.9 is the way to get AirDrop on Sonoma."
     fi
 elif [ "${OS_MAJOR:-0}" = "13" ]; then
-    # The Ventura kexts (experimental): 13.7.8 (22H730) checked offline only.
+    # The Ventura kexts: 13.7.8 (22H730) tested on hardware (AirDrop and Continuity Camera work from 0.8.0-alpha.1).
     if [ "$OS_BUILD" = "22H730" ]; then
-        pass "macOS $OS_VER ($OS_BUILD): its Wi-Fi stack was checked offline against the Ventura kexts, but Ventura isn't"
-        warn "tested on hardware yet, so please report your result. Use the Ventura ForbiddenItlwm and BTLEAdvFixup."
+        pass "macOS $OS_VER ($OS_BUILD): AirDrop and Continuity Camera work from 0.8.0-alpha.1 (Instant Hotspot still drops after joining)."
+        info "Use the Ventura ForbiddenItlwm and BTLEAdvFixup."
     else
         warn "macOS $OS_VER ($OS_BUILD): only Ventura 13.7.8 (22H730) is checked. On this build the Ventura kext keeps AirDrop"
         warn "off (normal Wi-Fi may still work). Updating to 13.7.8 is the way to get AirDrop on Ventura."
@@ -168,7 +171,8 @@ classify_device() { # family from the PCI device ID alone
         2725) echo "ax210-family-discrete";;
         7a70|7af0|51f0|51f1|54f0|7f70) echo "so-cnvi";;
         2726) echo "snj";;
-        2729|7e40) echo "ma";;
+        7e40) echo "mtl-ax211";;
+        2729) echo "ma";;
         08b1|08b2|08b3|08b4|095a|095b|3165|3166|24f3|24f4|24f5|24f6|24fb|24fd|2526|9df0|a370|31dc|30dc|271c|271b|42a4) echo "iwm";;
         42*|00[0-9a-f][0-9a-f]|08[89a][0-9a-f]|0082|0083|0084|0085|0087|0089|008a|008b|0090|0091|0892|0893|0894|0895|0896|0897|08ae|08af|088e|088f|0890|0891|0887|0888) echo "iwn";;
         272b|a840) echo "wifi7";;
@@ -185,6 +189,7 @@ describe_firmware() { # the firmware the Wi-Fi driver loaded says which radio is
         iwlwifi-cc-a0-*)        CARD_TIER=reported;    TEXT="AX200. Older family (22000). Users report AirDrop working on Sequoia 15.6.";;
         iwlwifi-Qu*-hr-*)       CARD_TIER=reported;    TEXT="Wi-Fi 6 HR radio (AX201, or the one-antenna AX101) on Ice, Comet or Tiger Lake. Users report the AX201 working on Tahoe 26.7.1 and 26.7.3 and on Sequoia 15.8.1 to 15.8.3. The AX101 is untested.";;
         iwlwifi-Qu*-jf-*)       CARD_TIER=needs-fixes; TEXT="Wi-Fi 5 JF radio (9560, or one-antenna 9461/9462) on Ice or Comet Lake. Older family (22000), untested.";;
+        iwlwifi-ma-b0-gf-a0-*)  CARD_TIER=reported;    TEXT="Meteor Lake AX211 CNVi (8086:7E40, MLD firmware 83). Users report Wi-Fi and AirDrop working from 0.8.0-alpha.1 (PRs #179/#180).";;
         iwlwifi-SoSnj-*|iwlwifi-ma-*|iwlwifi-QuQnj-*)
                                 CARD_TIER=unsupported; TEXT="Needs firmware ($1) that this driver doesn't bundle, so even normal Wi-Fi won't start.";;
         *)                      CARD_TIER=unknown;     TEXT="Firmware $1 isn't in the support table.";;
@@ -215,6 +220,7 @@ else
             so-cnvi) CARD_TIER=likely; warn "Alder Lake or newer CNVi slot. It could hold an AX211 (tested), AX201/AX203 or 9560-class radio."
                      info "Load ForbiddenItlwm (or AirportItlwm) and run this again to tell which radio it is.";;
             snj)    CARD_TIER=unsupported; fail "Device 0x2726 needs SoSnj firmware, which isn't bundled.";;
+            mtl-ax211) CARD_TIER=reported; pass "Meteor Lake AX211 CNVi (0x$WIFI_DEV). Users report Wi-Fi and AirDrop working from 0.8.0-alpha.1 (PRs #179/#180).";;
             ma)     CARD_TIER=unsupported; fail "Meteor Lake class CNVi (0x$WIFI_DEV) needs 'ma' firmware, which isn't bundled. Normal Wi-Fi won't start either.";;
             iwm)    CARD_TIER=port; fail "Older card (7000/8000/9000 series on the iwm driver part). It has no AirDrop code, and its firmware has no"
                     fail "rate control of its own. Supporting it is a large port, not a fix.";;
@@ -361,15 +367,15 @@ if [ -r "$BTD" ] && command -v perl >/dev/null 2>&1; then
             @extendedConnection = (n("0fb6bd5effffffe800cfd3ff") + n("0fb6bd5effffffe820d0d3ff") + n("0fb6bd5effffffe824d1d3ff"),
                                    n("bf010000009090e800cfd3ff") + n("bf010000009090e820d0d3ff") + n("bf010000009090e824d1d3ff"));
         } else {
-            # Tahoe: the 26.7.1 and 26.7.3 sets. Only one set can match a given bluetoothd.
+            # Tahoe: the 26.7.1, 26.7.3 and 26.7.4 (25G429) sets. Only one set can match a given bluetoothd.
             @advertising = (n("84c00f8438010000e80878f8ff488b084889c7ff91180900004189c6") + n("84c00f8438010000e81878f8ff488b084889c7ff91180900004189c6"),
                             n("84c0909090909090e80878f8ff488b084889c7b801000000904189c6") + n("84c0909090909090e81878f8ff488b084889c7b801000000904189c6"));
             @scanning = (n("84c00f8438010000e8b27af8ff488b084889c7ff91a80900004189c6") + n("84c00f8438010000e8c27af8ff488b084889c7ff91a80900004189c6"),
                          n("84c0909090909090e8b27af8ff488b084889c7b801000000904189c6") + n("84c0909090909090e8c27af8ff488b084889c7b801000000904189c6"));
-            @randomAddress = (n("83b83403000003772a31ffe83e6bceff") + n("83b83403000003772a31ffe81e6cceff"),
-                              n("83b83403000003772a90909090909090"));   # same patched bytes on both builds: count once
-            @extendedConnection = (n("0fb6bd5effffffe8cb9dcfff") + n("0fb6bd5effffffe8ab9ecfff"),
-                                   n("bf010000009090e8cb9dcfff") + n("bf010000009090e8ab9ecfff"));
+            @randomAddress = (n("83b83403000003772a31ffe83e6bceff") + n("83b83403000003772a31ffe81e6cceff") + n("83b83403000003772a31ffe8e26aceff"),
+                              n("83b83403000003772a90909090909090"));   # same patched bytes on all three builds: count once
+            @extendedConnection = (n("0fb6bd5effffffe8cb9dcfff") + n("0fb6bd5effffffe8ab9ecfff") + n("0fb6bd5effffffe86f9dcfff"),
+                                   n("bf010000009090e8cb9dcfff") + n("bf010000009090e8ab9ecfff") + n("bf010000009090e86f9dcfff"));
         }
         for my $p (["advertising", @advertising], ["scanning", @scanning], ["randomAddress", @randomAddress], ["extendedConnection", @extendedConnection]) {
             my ($name, $orig, $patched) = @$p;

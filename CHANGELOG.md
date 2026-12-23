@@ -2,6 +2,36 @@
 
 **Release names.** `x.y.z-stage.n`: `alpha` releases bring new or untested changes for testers; `beta` releases are tested on the project's hackintosh; `n` counts the builds of one version. `z` counts fixes after a stable release, so it stays 0 until a version is declared stable, and 1.0.0 will be the first stable release. Releases up to 0.5.3 were named `-test1` (now alpha) and `-beta1`.
 
+## 0.8.0-alpha.1
+
+Adds Continuity Camera (`llw0`) across all four macOS builds (tested on Tahoe and Ventura; untested on Sequoia and Sonoma), and AirDrop now works both ways on Ventura 13.7.8 (22H730). Also adds Meteor Lake AX211 (`8086:7E40`, MLD firmware 83) Wi-Fi and AWDL support, Tahoe 26.7.4 (`25G429`) verification, opt-in `-btleadvswirk` software IRK resolution, opt-in `-itlawdlunassoc` unassociated AirDrop, and a 32 MB DMA arena exhaustion fix. **BTLEAdvFixup 0.9.14.**
+
+**macOS builds**
+- **Tahoe 26.7.4 (`25G429`)** added to `AWDLBuildGuard.hpp` and `BTLEAdvPatches.hpp` ([PR #176](https://github.com/retropineaple/ForbiddenItlwm/pull/176) by kauansilvalopes), with the two shifted `bluetoothd` patterns for `randomAddress` and `extendedConnection`.
+
+**Continuity Camera (`llw0`)**
+- **Companion `llw0` low-latency interface (`ItlLLWInterface`)** and **RTG PHY sharing** (`AWDLRtgShare.hpp`, on by default; `-itlawdlnollw` and `-itlawdlnortgshare` turn them off), plus the UMI TX status byte fix and immediate peer-cache confirmation.
+- **ADDBA TID priority, `llw0` RX headroom, and opt-in real-time scheduler flags** ([PR #163](https://github.com/retropineaple/ForbiddenItlwm/pull/163), [PR #164](https://github.com/retropineaple/ForbiddenItlwm/pull/164), [PR #165](https://github.com/retropineaple/ForbiddenItlwm/pull/165) by aleramosdev, [#155](https://github.com/retropineaple/ForbiddenItlwm/issues/155)): prioritizes highest ready ADDBA TID (`TID 7` HEVC ahead of `TID 0`), enlarges `llw0` RX pool/queues with failure counters, and adds opt-in `-itlawdlrtgate` and `-itlawdlrtnoch6` scoped to an active 5 s `llw0` traffic lease.
+- Serialized `ItlLLWInterface` teardown and UMI/peer-cache timer shutdown, atomic `llw0` lease, throttled hot-path properties, and RTG share entry guards. Tested working on Tahoe and Ventura (AX211).
+
+**Ventura (`13.7.8`, `22H730`)**
+- **AirDrop and Continuity Camera now work on hardware** ([#76](https://github.com/retropineaple/ForbiddenItlwm/issues/76)). Implemented Ventura's missing AWDL get ioctls, `CHANNELS_INFO` (`207`) and `COUNTRY_CHANNELS_INFO` (`379`) on non-WCL builds, `COMPANION_SKYWALK_IF_CREATE` (`293`) + packet pool type 1 + ioctl `344` for `llw0`, native scan frame admission while associated, and trailing wildcard SSID slot handling in `ItlNativeScan.hpp`.
+- **Known limit on Ventura:** Instant Hotspot lists the iPhone and completes WPA2 association, but still drops shortly after joining.
+
+**Meteor Lake AX211 (`8086:7E40`)**
+- **Wi-Fi and AWDL on Intel's MLD firmware API** (`iwlwifi-ma-b0-gf-a0-83.ucode` + `.pnvm`, [PR #179](https://github.com/retropineaple/ForbiddenItlwm/pull/179) and [PR #180](https://github.com/retropineaple/ForbiddenItlwm/pull/180) by kauansilvalopes, porting CodeBH0's base support), with non-MLD path isolation and MLD BA/PHY/stop recovery fixes.
+
+**AirDrop & Wi-Fi**
+- **Opt-in unassociated AWDL (`-itlawdlunassoc`)** ([PR #186](https://github.com/retropineaple/ForbiddenItlwm/pull/186) by TranPhuong319): lets the AWDL listener run on Tahoe and Sequoia non-MLD `iwx` cards while Wi-Fi is on without an associated AP, with strict off-isolation when unset.
+- **32 MB DMA arena exhaustion fix:** per-buffer `ItlDmaArena::retire()` on failed `iwx_tvqm_enable_txq()` instead of freezing recycling globally, dynamic TVQM TX ring frees on stop and clean AWDL teardown, and `ItlwmDMAUsedBytes`/`HighWaterBytes`/`RetiredBytes`/`Failures`/`Deferred` properties.
+- **Sync-in-peer-slots keepalive:** keeps a 5 GHz sync frame landing in the peer's own slots on the listener's channel (`-itlschedkeepaliveoff` turns it off).
+- **Diagnostics:** per-second stall timeline (`tools/compat/awdl_timeline.sh`), firmware TLC rate/width in `ITLAWDLPeerTlc`, and ranging request counters (`ItlwmRangingRequests`, [#85](https://github.com/retropineaple/ForbiddenItlwm/issues/85)).
+
+**Bluetooth: BTLEAdvFixup 0.9.14**
+- **Opt-in software IRK/RPA resolver (`-btleadvswirk`)** (credit: mor3a, [#167](https://github.com/retropineaple/ForbiddenItlwm/issues/167), [#172](https://github.com/retropineaple/ForbiddenItlwm/issues/172)): requires `-btleadvirklist`; resolves paired devices' private addresses in kernel via AES-128 without touching the controller's hardware resolving list, injects live RPAs into the Filter Accept List, and rewrites LE Enhanced Connection Complete back to the identity address. Includes unlocked AES execution, multi-report parsing, table-full handling, and FAL cleanup on remove/clear.
+- Tahoe `26.7.4 (25G429)` `bluetoothd` patterns ([PR #176](https://github.com/retropineaple/ForbiddenItlwm/pull/176)).
+- Fixed `completionPool` slot release on fast-path exit.
+
 ## 0.7.0-beta.4
 
 Ventura 13.7.8 (22H730) gets its own ForbiddenItlwm and BTLEAdvFixup builds. Turning Bluetooth off and on no longer makes `bluetoothd` restart itself, AirDrop sends with short guard interval on 80 MHz, and a failed AirDrop queue setup no longer leaves a firmware queue behind. With `-btleadvirklist`, Bluetooth mice and keyboards that reconnect with their public address are no longer ignored. Tahoe 26.7.4's build 25G424 is verified. **BTLEAdvFixup 0.9.13.**

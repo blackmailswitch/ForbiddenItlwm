@@ -203,7 +203,7 @@ inline unsigned extendListenerPlan(uint8_t (&listenerPlan)[16], uint8_t ours, ui
             if (listenerPlan[i] == station)
                 ++stationSlots;
     }
-    const bool keepTrailingZero = stationSlots < 2;
+    const bool keepTrailingZero = station != 0 && stationSlots < 2;
     unsigned extended = 0;
     for (unsigned pass = 0; pass < 2; ++pass) {
         for (unsigned i = 0; i < 16; ++i) {

@@ -15,6 +15,8 @@
 // same way (Discussion #98): its kernel differs from 25G342's, but every table, layout and import matches.
 // 25G424 (a later 26.7.4 build) the same way: its kernel differs from 25G422's, but every table, layout and
 // import matches, and the 0.7.0-beta.3 kext (the same imports as 0.7.0-beta.4's) ran AirDrop on it.
+// 25G429 (a third 26.7.4 build) the same way: its six IO80211 tables' sizes and names match 25G342's and every import
+// of the kext is present; AirDrop ran on it on hardware, with a kext that also carries Meteor Lake support.
 // Sequoia: 24H23 (15.8) and 24H241 (15.8.3) offline, from their Kernel Debug Kits (identical
 // IO80211Family virtual tables; the AWDL subclass audited against them). 24H32 is binary-identical to 24H23,
 // and 24H230 and 24H232 carry 24H241's kernel and IO80211Family. The 15.7.x builds 24G419, 24G517 and 24G830:
@@ -77,6 +79,7 @@ constexpr VerifiedBuild kVerifiedBuilds[] = {
     {"25G416", "xnu-12377.161.15.702.13~1/RELEASE_X86_64"},   // macOS 26.7.3 (check-my-mac report)
     {"25G422", "xnu-12377.161.15.702.20~1/RELEASE_X86_64"},   // macOS 26.7.4 beta (check-my-mac report)
     {"25G424", "xnu-12377.161.15.702.20~2/RELEASE_X86_64"},   // macOS 26.7.4 (check-my-mac report)
+    {"25G429", "xnu-12377.161.15.702.20~3/RELEASE_X86_64"},   // macOS 26.7.4 (check-my-mac report, then on hardware)
 };
 #endif
 

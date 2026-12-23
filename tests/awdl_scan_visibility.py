@@ -21,6 +21,9 @@ assert "mbuf_freem(m);\n            return;" in source[handoff:start]
 # The listener rule is one helper, shared with iwx_rx_mpdu_mq's early drop.
 helper_start = source.index("static bool awdlCoexListenerFrame(")
 helper = source[helper_start:source.index("\n}\n", helper_start) + 3]
+# What counts as hearing everything on the listener's channel: promiscuous receive, or an active MLD listener link.
+hears_start = source.index("static bool awdlMldHearing;")
+helper = source[hears_start:source.index("\n", source.index("awdlCoexHearsAll()", hears_start)) + 1] + helper
 # iwx_rx_mpdu_mq drops the listener's encrypted frames before the hardware decryption check counts them,
 # and its too-short control frames before is_rx_tooshort, with the same rule; AWDL frames are never encrypted.
 mq_start = source.index("iwx_rx_mpdu_mq(struct")
@@ -51,6 +54,8 @@ struct ieee80211com {
 #ifdef AIRPORT_WCL
     bool ic_wcl_scan_requested;
     bool ic_wcl_scan_active;   // the request's type; left set after a scan (#119)
+#else
+    bool ic_native_scan_active;
 #endif
 };
 struct Packet { uint8_t *data; size_t length; bool freed = false; };
@@ -59,7 +64,7 @@ static size_t mbuf_len(Packet *m) { return m->length; }
 static void mbuf_freem(Packet *m) { assert(!m->freed); m->freed = true; }
 static unsigned ieee80211_chan2ieee(ieee80211com *, ieee80211_channel *c) { return c->number; }
 
-static bool awdlSchedCh6, awdlSchedCh6Added, awdlCoexProbe;
+static bool awdlSchedCh6, awdlSchedCh6Added, awdlCoexProbe, awdlUnassoc;
 static bool awdlCoexPromiscLive, awdlCoexPromiscUncertain, awdlRxMacMaskValid;
 static unsigned awdlRxMacMask, awdlCoexChannel;
 static unsigned awdlScanFramesPassed, awdlSchedCh6Dropped;
@@ -90,11 +95,14 @@ int main() {
 #ifdef AIRPORT_WCL
         ic.ic_wcl_scan_requested = false;
         ic.ic_wcl_scan_active = false;
+#else
+        ic.ic_native_scan_active = false;
 #endif
         stationChannel.number = 36;
         awdlSchedCh6 = awdlSchedCh6Added = true;
         awdlCoexProbe = awdlCoexPromiscLive = true;
         awdlCoexPromiscUncertain = false;
+        awdlMldHearing = false;
         awdlRxMacMaskValid = false;
         awdlRxMacMask = 0;
         awdlCoexChannel = 149;
@@ -118,12 +126,7 @@ int main() {
         return !packet.freed;
     };
 
-    const unsigned scanModes =
-#ifdef AIRPORT_WCL
-        4;
-#else
-        3;
-#endif
+    const unsigned scanModes = 4;
     for (unsigned mode = 0; mode < scanModes; ++mode) {
         for (unsigned channel : {6U, 44U, 149U}) {
             for (unsigned subtype : {0x80U, 0x50U, 0x40U, 0xd0U, 0x08U, 0x88U}) {
@@ -140,6 +143,9 @@ int main() {
                     // An active scan that has finished leaves ic_wcl_scan_active set: no exception from it (#119).
                     if (mode == 0)
                         ic.ic_wcl_scan_active = true;
+#else
+                    if (mode == 3)
+                        ic.ic_native_scan_active = true;
 #endif
                     const bool expected = mode != 0 && length >= 24 &&
                         (subtype == 0x80 || subtype == 0x50);
@@ -164,6 +170,18 @@ int main() {
             awdlRxMacMaskValid = true;
             awdlRxMacMask = 1U << kAwdlCoexMacId;
             assert(receive(24, 0x80, 0, false) == scanning);
+        }
+    }
+    // The MLD listener is never promiscuous, but is kept from the station in the same way while its link is active.
+    for (bool hearing : {false, true}) {
+        for (bool scanning : {false, true}) {
+            reset();
+            ic.ic_state = scanning ? IEEE80211_S_SCAN : IEEE80211_S_RUN;
+            awdlCoexPromiscLive = false;
+            awdlMldHearing = hearing;
+            assert(receive(24, 0x80, 149) == (scanning || !hearing));
+            assert(receive(24, 0x08, 149) == !hearing);
+            assert(receive(24, 0x08, 36));
         }
     }
     // Traffic for the station's own channel remains eligible without any scan.

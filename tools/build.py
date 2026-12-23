@@ -10,15 +10,15 @@ Each target is a separate kext; never load one on the other macOS version."""
 import argparse,concurrent.futures,hashlib,os,plistlib,re,subprocess,sys
 from pathlib import Path
 R=Path(__file__).resolve().parents[1]
-NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.0'
+NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.8.0'
 # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
 TARGETS={
-    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.7.0-beta.4',skip=('macOS15','macOS14','macOS13')),
-    'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.7.0-beta.4-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
+    'tahoe':dict(io80211='__MAC_26_0',marker='forbidden-0.8.0-alpha.1',skip=('macOS15','macOS14','macOS13')),
+    'sequoia':dict(io80211='__MAC_15_2',marker='forbidden-0.8.0-alpha.1-sequoia',skip=('macOS15','macOS26','macOS14','macOS13')),
     # Sonoma 14.4 and later: IO80211FamilyV2 without WCL, as upstream's AirportItlwm-Sonoma14.4 target.
-    'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.7.0-beta.4-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),
+    'sonoma':dict(io80211='__MAC_14_4',marker='forbidden-0.8.0-alpha.1-sonoma',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),
     # Ventura 13.7.8: the Skywalk IO80211Family (1200.13), without WCL and without the Protocol classes Sonoma added.
-    'ventura':dict(io80211='__MAC_13_0',marker='forbidden-0.7.0-beta.4-ventura',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),
+    'ventura':dict(io80211='__MAC_13_0',marker='forbidden-0.8.0-alpha.1-ventura',skip=('macOS15','macOS26','macOS14','macOS13'),wcl=False),
 }
 # Warnings for ForbiddenItlwm/ sources. The disabled ones only fire in Apple's private headers.
 PROJECT_WARNINGS=['-Wall','-Wextra','-Wsign-compare','-Wuninitialized','-Wsometimes-uninitialized','-Werror=sign-compare','-Werror=uninitialized','-Werror=sometimes-uninitialized',
@@ -37,7 +37,9 @@ def main():
     a.add_argument('--target',choices=sorted(TARGETS),default='tahoe');a=a.parse_args();T=TARGETS[a.target]
     out=a.out;obj=out/'obj';obj.mkdir(parents=True,exist_ok=True)
     fw=R/'include/FwBinary.cpp'
-    if not fw.exists():subprocess.run([sys.executable,R/'scripts/zlib_compress_fw.py',fw,str(R/'itlwm/firmware')+'/'],check=True)
+    fw_dir=R/'itlwm/firmware'
+    fw_stale=(not fw.exists()) or any(p.stat().st_mtime > fw.stat().st_mtime for p in [fw_dir, *fw_dir.iterdir()] if p.is_file() or p==fw_dir)
+    if fw_stale:subprocess.run([sys.executable,R/'scripts/zlib_compress_fw.py',fw,str(fw_dir)+'/'],check=True)
     sdk=R/'MacKernelSDK'
     dirs=sorted({p.parent for p in R.rglob('*.h') if 'MacKernelSDK' not in p.parts and 'build' not in p.parts and not set(T['skip'])&set(p.parts)})
     info=obj/'_info.cpp'

@@ -66,6 +66,9 @@ volatile uint32_t itlAWDLReqSecondaryMaster;
 // (sendUnicastMI, from handleUmiTimer) when a peer is waiting for this Mac, e.g. to set up a data path.
 volatile uint32_t itlAWDLUmiPending, itlAWDLUmiGo;
 volatile uint64_t itlAWDLUmiAtUS;
+// 1 while the companion low-latency interface (llw0 / Continuity Camera) is active.
+volatile uint32_t itlAWDLLlwActive;
+extern void itlAWDLTouchLlwTraffic();
 static bool itlAWDLUmiOn()
 {
     static int cached = -1;
@@ -301,6 +304,7 @@ static void itlAwStartFire(OSObject *owner, IOTimerEventSource *sender);
 #include "IOPCIEDeviceWrapper.hpp"
 #if defined(ITL_AWDL_NATIVE)
 #include "AirportAWDLInterface.hpp"
+#include "AirportLLWInterface.hpp"
 #include <Airport/IO80211ManagementBuffer.h>
 // The tested set, on by default from 0.7.0-alpha.2 (AWDLBuildGuard.cpp).
 extern bool itlAWDLFlag(const char *name);
@@ -324,6 +328,26 @@ OSDefineMetaClassAndStructors(AirportItlwm, IO80211Controller);
 OSDefineMetaClassAndStructors(CTimeout, OSObject)
 #if defined(ITL_AWDL_NATIVE)
 OSDefineMetaClassAndStructors(ItlAWDLInterface, IO80211AWDLProtocol)
+OSDefineMetaClassAndStructors(ItlLLWInterface, IO80211InfraInterface)
+
+extern void itlSkywalkSetLowLatencyEnabled(IO80211SkywalkInterface *, bool)
+    __asm__("__ZN23IO80211SkywalkInterface20setLowLatencyEnabledEb");
+extern void itlSkywalkSetParentInterface(IO80211SkywalkInterface *, IO80211VirtualInterface *)
+    __asm__("__ZN23IO80211SkywalkInterface18setParentInterfaceEP23IO80211VirtualInterface");
+extern void itlVirtualSetCompanionLLW(IO80211VirtualInterface *, IO80211SkywalkInterface *)
+    __asm__("__ZN23IO80211VirtualInterface38setCompanionLowLatencySkywalkInterfaceEP23IO80211SkywalkInterface");
+#if __IO80211_TARGET != __MAC_14_4 && !defined(ITL_VENTURA)   // Sonoma and Ventura (22H730) don't export it
+extern void itlSkywalkSetInitMacAddress(IO80211SkywalkInterface *, ether_addr &)
+    __asm__("__ZN23IO80211SkywalkInterface17setInitMacAddressER10ether_addr");
+#endif
+#if __IO80211_TARGET != __MAC_14_4
+extern UInt32 itlSkywalkGetInterfaceId(IO80211SkywalkInterface *)
+    __asm__("__ZN23IO80211SkywalkInterface14getInterfaceIdEv");
+extern void itlSkywalkSetInterfaceId(IO80211SkywalkInterface *, UInt32)
+    __asm__("__ZN23IO80211SkywalkInterface14setInterfaceIdEj");
+extern void itlSkywalkSetCompanionInterfaceId(IO80211SkywalkInterface *, UInt32)
+    __asm__("__ZN23IO80211SkywalkInterface23setCompanionInterfaceIdEj");
+#endif
 #endif
 
 IO80211WorkQueue *_fWorkloop;
@@ -418,6 +442,9 @@ IOReturn ItlAWDLInterface::setAWDL_PEER_TRAFFIC_REGISTRATION(apple80211_awdl_pee
 // only on the delete indication. (An earlier note here said it couldn't reach IO80211 on awdl0; the 26.7.2
 // AWDL peer manager passes event 0x33 on while AWDL is on.)
 extern void itlAWDLPeerCacheChanged(uint32_t opcode, const uint8_t *mac);
+extern void itlAWDLPeerCacheKick();
+// Indication runs posted by that kick (the rest go out from the 0.4 s tick or the watchdog). ITLAWDLPeerCache "fast".
+static uint32_t itlPeerCacheFastPosts;
 IOReturn ItlAWDLInterface::setPEER_CACHE_CONTROL(apple80211_peer_cache_control *data)
 {
     if (!nativeState.accept || !peerCacheAccept) {
@@ -450,6 +477,12 @@ IOReturn ItlAWDLInterface::setPEER_CACHE_CONTROL(apple80211_peer_cache_control *
     // The stations follow macOS's cache (AWDLCacheStations.hpp), for each request it accepted.
     if (result == kIOReturnSuccess)
         itlAWDLPeerCacheChanged(opcode, raw + 8);
+    // The indication goes out right after this call returns, as a chip's does, not at the next 0.4 s tick: macOS's
+    // UMI timer checks "cached" about 60 to 150 ms after the add and drops a peer that isn't (2026-12-04 13:16:54 and
+    // 13:19:31, the indication 261 and 262 ms late: "Not sending UMI because peer ... is not cached", then the
+    // RemoteCamera registration failed with EIO and the camera ran without RealTimeGroup).
+    if (result == kIOReturnSuccess)
+        itlAWDLPeerCacheKick();
     peerCacheLastOp = opcode;
     peerCacheLastVersion = version;
     peerCacheLastPeer[0] = raw[12];
@@ -462,12 +495,12 @@ IOReturn ItlAWDLInterface::setPEER_CACHE_CONTROL(apple80211_peer_cache_control *
 // bytes are shown.
 void ItlAWDLInterface::publishPeerCache()
 {
-    char text[256];
+    char text[320];
     snprintf(text, sizeof(text), "adds %u updates %u deletes %u other %u refused %u; last op %u ver %u peer ..:%02x:%02x; "
-             "asked %u already cached %u, indications posted %u lost %u; activity rx %u tx %u%s",
+             "asked %u already cached %u, indications posted %u lost %u (fast runs %u); activity rx %u tx %u%s",
              peerCacheAdds, peerCacheUpdates, peerCacheDeletes, peerCacheOther, peerCacheRefused, peerCacheLastOp, peerCacheLastVersion,
              peerCacheLastPeer[0], peerCacheLastPeer[1], peerCache.asks, peerCache.alreadyCached, peerCache.posted,
-             peerCache.dropped, peerCache.rxGiven, peerCache.txGiven,
+             peerCache.dropped, itlPeerCacheFastPosts, peerCache.rxGiven, peerCache.txGiven,
              peerCacheAsk ? "" : " (not asking: -itlnopeercachereq)");
     setProperty("ITLAWDLPeerCache", text);
 }
@@ -499,19 +532,31 @@ extern "C" void itlPeerSetLastRxUnicast(void *peer, unsigned long long when)
     __asm__("__ZN11IO80211Peer28setLastRxUnicastLinkActivityEy");
 extern "C" void itlPeerSetLastQueuePacket(void *peer, unsigned long long when)
     __asm__("__ZN11IO80211Peer18setLastQueuePacketEy");
-void ItlAWDLInterface::runPeerCache()
+bool ItlAWDLInterface::postPeerCacheIndications(bool fast)
 {
     if (!nativeState.accept || !peerCacheAccept)
-        return;
+        return false;
     constexpr unsigned kPeerCacheControlEvent = 51;
     ItlAWDL::PeerCacheRequests::Indication in;
-    bool changed = false;
+    bool posted = false;
     while (peerCache.next(&in)) {
         uint8_t control[ItlAWDL::PeerCacheRequests::kControlBytes];
         ItlAWDL::PeerCacheRequests::control(in, control);
         reportDataPathEvents(kPeerCacheControlEvent, control, sizeof(control), false);
-        changed = true;
+        posted = true;
     }
+    if (posted && fast) {
+        ++itlPeerCacheFastPosts;
+        publishPeerCache();
+    }
+    return posted;
+}
+
+void ItlAWDLInterface::runPeerCache()
+{
+    if (!nativeState.accept || !peerCacheAccept)
+        return;
+    bool changed = postPeerCacheIndications();
     {
         ItlAWDL::DataPeer peers[ItlAWDL::PeerCacheRequests::kPeers];
         uint8_t due[ItlAWDL::PeerCacheRequests::kPeers][6];
@@ -608,6 +653,16 @@ IOReturn ItlAWDLInterface::setMacAddress(ether_addr &address)
     IOLockLock(lock);
     memcpy(localFrameAddress, &address, sizeof(localFrameAddress));
     IOLockUnlock(lock);
+    if (queueWorkLoop) {
+        queueWorkLoop->runAction([](OSObject *owner, void *arg, void*, void*, void*) -> IOReturn {
+            auto *self = static_cast<ItlAWDLInterface *>(owner);
+            if (self->companionLLW)
+                self->companionLLW->updateMacAddress(*static_cast<const ether_addr *>(arg));
+            return kIOReturnSuccess;
+        }, this, &address);
+    } else if (companionLLW) {
+        companionLLW->updateMacAddress(address);
+    }
     setProperty("ItlwmAWDLAddressSetCalls", ++addressSetCalls, 32);
     return kIOReturnSuccess;
 }
@@ -666,7 +721,7 @@ IOReturn ItlAWDLInterface::noteOobRequest(const apple80211_awdl_oob_request *dat
 IOReturn ItlAWDLInterface::setAWDL_OOB_REQUEST(apple80211_awdl_oob_request *data)
 {
     const IOReturn result = noteOobRequest(data, "setAWDL_OOB_REQUEST");
-    if (result == kIOReturnSuccess && itlAWDLUmiOn())
+    if (result == kIOReturnSuccess && (itlAWDLUmiOn() || companionLLW != nullptr))
         storeUnicastMI(data);
     return result;
 }
@@ -692,31 +747,42 @@ void ItlAWDLInterface::storeUnicastMI(const apple80211_awdl_oob_request *data)
         groupPeer || !ensureConfigurationLock()) {
         ++umiRejected;
         setProperty("ItlwmAWDLUmiRejected", umiRejected, 32);
+        if (!groupPeer)
+            noteUnicastMIStatus(peer, false);   // never sent: the chip would report it as not acked
         return;
     }
     auto *local = static_cast<uint8_t *>(IOMalloc(length));
-    if (!local)
+    if (!local) {
+        noteUnicastMIStatus(peer, false);
         return;
+    }
     memcpy(local, source, length);
     if (!ItlAWDL::masterIndicationWellFormed(local, length)) {
         IOFree(local, length);
         ++umiRejected;
         setProperty("ItlwmAWDLUmiRejected", umiRejected, 32);
+        noteUnicastMIStatus(peer, false);
         return;
     }
     if (options & 8)
         ++umiOnDwell;
     IOLockLock(configurationLock);
-    if (umiLength)
+    uint8_t replacedPeer[6];
+    const bool replaced = umiLength != 0;
+    if (replaced) {
         ++umiReplaced;
+        memcpy(replacedPeer, umiPeer, sizeof(replacedPeer));
+    }
     memcpy(umiBody, local, length);
     umiLength = length;
     memcpy(umiPeer, peer, sizeof(umiPeer));
     umiAtUS = itlAWDLUptimeUS();
     itlAWDLUmiAtUS = umiAtUS;
+    __atomic_store_n(&itlAWDLUmiPending, 1U, __ATOMIC_SEQ_CST);
     IOLockUnlock(configurationLock);
     IOFree(local, length);
-    __atomic_store_n(&itlAWDLUmiPending, 1U, __ATOMIC_SEQ_CST);
+    if (replaced)
+        noteUnicastMIStatus(replacedPeer, false);   // the older one never went out
 }
 
 bool ItlAWDLInterface::takeUnicastMI(uint8_t *output, size_t capacity, size_t *written, uint8_t peer[6], uint64_t nowUS,
@@ -735,17 +801,20 @@ bool ItlAWDLInterface::takeUnicastMI(uint8_t *output, size_t capacity, size_t *w
         memcpy(peer, umiPeer, 6);
     }
     umiLength = 0;
-    IOLockUnlock(configurationLock);
     __atomic_store_n(&itlAWDLUmiPending, 0U, __ATOMIC_SEQ_CST);
+    IOLockUnlock(configurationLock);
     bool built = false;
     // macOS asks inside its AW for the peer it is waiting on; the radio holds one at most 1.1 s for the peer's AW, so
     // one older than 2.2 s (no frame went out meanwhile) is stale.
-    if (length && nowUS > atUS && nowUS - atUS > 2200000ULL)
+    if (length && nowUS > atUS && nowUS - atUS > 2200000ULL) {
         ++umiStale;
-    else if (length) {
+        noteUnicastMIStatus(peer, false);
+    } else if (length) {
         built = buildMITLVs(mi, length, output, capacity, written, execSlots);
-        if (!built)
+        if (!built) {
             ++umiBuildFailed;
+            noteUnicastMIStatus(peer, false);
+        }
     }
     IOFree(mi, sizeof(umiBody));
     publishUnicastMI();
@@ -760,10 +829,66 @@ void ItlAWDLInterface::noteUnicastMISent()
 
 void ItlAWDLInterface::publishUnicastMI()
 {
-    char text[160];
-    snprintf(text, sizeof(text), "requests %u rejected %u replaced %u sent %u stale %u build-failed %u on-dwell %u",
-             umiRequests, umiRejected, umiReplaced, umiSent, umiStale, umiBuildFailed, umiOnDwell);
+    char text[224];
+    snprintf(text, sizeof(text), "requests %u rejected %u replaced %u sent %u stale %u build-failed %u on-dwell %u; "
+             "status acked %u not-acked %u posted %u dropped %u",
+             umiRequests, umiRejected, umiReplaced, umiSent, umiStale, umiBuildFailed, umiOnDwell,
+             umiAcked, umiNotAcked, umiStatusPosted, umiStatusDropped);
     setProperty("ItlwmAWDLUmi", text);
+}
+
+bool ItlAWDLInterface::unicastMIStatusOn() const
+{
+    return itlAWDLUmiOn() || companionLLW != nullptr;
+}
+
+extern void itlAWDLUmiStatusKick();
+void ItlAWDLInterface::noteUnicastMIStatus(const uint8_t peer[6], bool acked)
+{
+    if (!peer || (peer[0] & 1) || !unicastMIStatusOn() || !ensureConfigurationLock())
+        return;
+    IOLockLock(configurationLock);
+    const bool room = umiStatusCount < kUmiStatusQueue;
+    if (room) {
+        UmiStatus &entry = umiStatusQueue[(umiStatusHead + umiStatusCount) % kUmiStatusQueue];
+        memcpy(entry.peer, peer, sizeof(entry.peer));
+        entry.acked = acked;
+        ++umiStatusCount;
+    }
+    IOLockUnlock(configurationLock);
+    if (!room)
+        ++umiStatusDropped;
+    else
+        ++(acked ? umiAcked : umiNotAcked);
+    itlAWDLUmiStatusKick();
+}
+
+void ItlAWDLInterface::runUnicastMIStatus()
+{
+    if (!configurationLock || !nativeState.accept)
+        return;
+    constexpr unsigned kUnicastAfStatusEvent = 0x45;
+    UmiStatus due[kUmiStatusQueue];
+    unsigned n = 0;
+    IOLockLock(configurationLock);
+    while (umiStatusCount && n < kUmiStatusQueue) {
+        due[n++] = umiStatusQueue[umiStatusHead];
+        umiStatusHead = (umiStatusHead + 1) % kUmiStatusQueue;
+        --umiStatusCount;
+    }
+    IOLockUnlock(configurationLock);
+    for (unsigned i = 0; i < n; ++i) {
+        // apple80211_actionFrame_status as processUnicastAfStatus reads it (26.7.2, 15.8.3): peer at +0, TX
+        // status at +6, where 0 is "acked" and anything else "DID NOT ack" (a status code, not a flag). The rest
+        // stays zero.
+        uint8_t status[64] = {};
+        memcpy(status, due[i].peer, 6);
+        status[6] = due[i].acked ? 0 : 1;
+        reportDataPathEvents(kUnicastAfStatusEvent, status, sizeof(status), false);
+        ++umiStatusPosted;
+    }
+    if (n)
+        publishUnicastMI();
 }
 
 IOReturn ItlAWDLInterface::setAWDL_OOB_AUTO_REQUEST(apple80211_awdl_oob_request *data)
@@ -1103,6 +1228,12 @@ void ItlAWDLInterface::observeDataFrame(const uint8_t *frame, size_t length)
         ++itlAWDLRxSelf;
         return;
     }
+    // Plain RFC 1042 IPv6 (no Apple AWDL header) belongs exclusively to llw0 (Continuity Camera).
+    if (view.ip.lowLatency) {
+        if (companionLLW && companionLLW->deliverDataFrame(view))
+            itlAWDLTouchLlwTraffic();
+        return;
+    }
     if (view.ip.minExtension != 3 || view.ip.presence != 4) {
         ++itlAWDLRxMetaOther;
         itlAWDLRxMetaLast = uint32_t(view.ip.minExtension) << 8 | view.ip.presence;
@@ -1204,9 +1335,37 @@ IOReturn ItlAWDLInterface::receiveManagementFrame(IO80211Controller *controller,
         // Count submissions only. Native peer acceptance needs separate evidence.
         if (managementSubmissions == 1 || !(managementSubmissions % 100))
             setProperty("ItlwmAWDLManagementSubmissions", managementSubmissions, 32);
+#if defined(ITL_VENTURA)
+        afRssi.note(frame + 10, rssi);
+        if (managementSubmissions <= 8 || !(managementSubmissions % 50))
+            publishAFRssi();
+#endif
     }
     return result;
 }
+
+#if defined(ITL_VENTURA)
+// One line per sender: frames, last/mean/min/max RSSI in dBm, and how many frames reached -75
+// (the -78 edge macOS sets, + 3) and -62 (the -65 default, + 3), isPeerRoutable's bars (22H730).
+void ItlAWDLInterface::publishAFRssi()
+{
+    char text[512] = {};
+    size_t at = 0;
+    for (unsigned i = 0; i < afRssi.used && at < sizeof(text); ++i) {
+        const auto &s = afRssi.slots[i];
+        const int n = snprintf(text + at, sizeof(text) - at,
+            "%s%02x:%02x:%02x:%02x:%02x:%02x n %u last %d mean %d min %d max %d >=-75 %u >=-62 %u",
+            i ? "; " : "", s.addr[0], s.addr[1], s.addr[2], s.addr[3], s.addr[4], s.addr[5],
+            s.frames, s.last, afRssi.mean(s), s.min, s.max, s.atEdge, s.atDefault);
+        if (n <= 0)
+            break;
+        at += size_t(n);
+    }
+    if (afRssi.overflow && at < sizeof(text))
+        snprintf(text + at, sizeof(text) - at, "; other %u", afRssi.overflow);
+    setProperty("ItlwmAWDLVenturaAFRssi", text);
+}
+#endif
 
 // Both flags enqueuePackets requires, per queue: IOEventSource's enabled state and
 // the native flag at +0xcc, which only IOSkywalkPacketQueue::initialize sets (25G241).
@@ -1280,6 +1439,7 @@ UInt32 ItlAWDLInterface::acceptTransmit(IOSkywalkPacket *const *packets, UInt32 
             auto &frame = transmitFrames[(transmitHead + transmitQueued) % transmitFrameCount];
             memcpy(frame.bytes, bytes, length);
             frame.length = uint16_t(length);
+            frame.lowLatency = 0;
             ++transmitQueued;
             queued = true;
         }
@@ -1288,6 +1448,22 @@ UInt32 ItlAWDLInterface::acceptTransmit(IOSkywalkPacket *const *packets, UInt32 
     }
     transmitAccepted += accepted;
     return accepted;
+}
+
+bool ItlAWDLInterface::enqueueLowLatencyTransmit(const uint8_t *bytes, size_t length)
+{
+    if (!dataTransmitEnabled || !bytes || length < 14 || length > sizeof(transmitFrames->bytes) ||
+        !transmitFrames || transmitQueued >= transmitFrameCount) {
+        ++transmitDropped;
+        return false;
+    }
+    auto &frame = transmitFrames[(transmitHead + transmitQueued) % transmitFrameCount];
+    memcpy(frame.bytes, bytes, length);
+    frame.length = uint16_t(length);
+    frame.lowLatency = 1;
+    ++transmitQueued;
+    itlAWDLTouchLlwTraffic();
+    return true;
 }
 
 bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *written,
@@ -1336,8 +1512,11 @@ bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *wr
         auto &peer = parkedPeerTable[pick];
         const unsigned index = peer.first;
         auto &frame = parkedFrames[index];
-        const auto result = ItlAWDL::buildDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
-                                                                transmitSequence, output, available, written);
+        const auto result = frame.lowLatency
+            ? ItlAWDL::buildPlainDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
+                                                       transmitSequence, output, available, written)
+            : ItlAWDL::buildDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
+                                                  transmitSequence, output, available, written);
         peer.first = frame.next;
         if (!--peer.count) {
             parkedPeerTable[pick] = parkedPeerTable[--parkedPeerCount];
@@ -1358,8 +1537,11 @@ bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *wr
     }
     while (transmitQueued) {
         const auto &frame = transmitFrames[transmitHead];
-        const auto result = ItlAWDL::buildDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
-                                                                transmitSequence, output, available, written);
+        const auto result = frame.lowLatency
+            ? ItlAWDL::buildPlainDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
+                                                       transmitSequence, output, available, written)
+            : ItlAWDL::buildDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
+                                                  transmitSequence, output, available, written);
         // Hold what is for the capped peer. With holdEverySize (iface160) that is every unicast data frame for
         // it: a short frame let past would overtake the held packets of the same QUIC connection on the
         // listener's unpaused queue, and QUIC counts overtaken packets as lost. Without it, only payload-sized
@@ -1389,6 +1571,7 @@ bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *wr
                 slot.length = frame.length;
                 slot.next = 0xffff;
                 slot.order = ++parkedSerial;
+                slot.lowLatency = frame.lowLatency;
                 memcpy(slot.bytes, frame.bytes, frame.length);
                 if (behindParked) {
                     auto &peer = parkedPeerTable[parkedAt];
@@ -1445,8 +1628,11 @@ bool ItlAWDLInterface::popTransmitFor(uint8_t *output, size_t available, size_t 
     if (frame.length < 14 || !ItlAWDL::sameAddress(frame.bytes, destination))
         return false;
     size_t length = 0;
-    const auto result = ItlAWDL::buildDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
-                                                            transmitSequence, output, available, &length);
+    const auto result = frame.lowLatency
+        ? ItlAWDL::buildPlainDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
+                                                   transmitSequence, output, available, &length)
+        : ItlAWDL::buildDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
+                                              transmitSequence, output, available, &length);
     if (result != ItlAWDL::BuildResult::Ready || length > maxLength || output[0] != 0x08 || (output[4] & 1) ||
         !ItlAWDL::sameAddress(output + 4, destination))
         return false;   // left for popTransmit, which handles it as before (a bad one is dropped there)
@@ -1485,7 +1671,8 @@ bool ItlAWDLInterface::serviceTransmit()
             depths->release();
         }
     }
-    return transmitQueued || parkedQueued || transmitDoneCount;
+    const bool llwMore = companionLLW ? companionLLW->serviceTransmit() : false;
+    return transmitQueued || parkedQueued || transmitDoneCount || llwMore;
 }
 
 UInt32 ItlAWDLInterface::rejectTransmit(OSObject *owner, IOSkywalkTxSubmissionQueue*,
@@ -1541,6 +1728,7 @@ void ItlAWDLInterface::drainTransmitDone()
 
 void ItlAWDLInterface::releaseNetworkResources()
 {
+    destroyCompanionLLW();
     // In the queues' work loop, like serviceTransmit, so the two never run at once. Always, and in one
     // action: stop accepting, disable the submission queue, then drain. Before, the drain ran only if packets
     // were held when checked outside the loop, and transmit stayed on until the queues were removed below,
@@ -1704,6 +1892,7 @@ IOReturn ItlAWDLInterface::initializeNetwork(IO80211Controller *controller,
     };
     if (!controller || !workLoop || nativeStarted)
         return kIOReturnBadArgument;
+    ownerController = controller;
     if (!ensureConfigurationLock())
         return kIOReturnNoMemory;
     static_assert(sizeof(address) == sizeof(localFrameAddress), "native AWDL address size");
@@ -1945,6 +2134,470 @@ IO80211VirtualInterface *AirportItlwm::createVirtualInterface(ether_addr *addres
 #endif
     return super::createVirtualInterface(address, role);
 }
+
+#if defined(ITL_AWDL_NATIVE)
+static bool itlAWDLLlwEnabled()
+{
+    static int cached = -1;
+    if (cached < 0) {
+        int noLlw = 0;
+        cached = PE_parse_boot_argn("-itlawdlnollw", &noLlw, sizeof(noLlw)) ? 0 : 1;
+    }
+    return cached == 1;
+}
+
+IOReturn ItlLLWInterface::setPowerState(unsigned long, IOService *)
+{
+    // Avoid deadlocking against the controller/AWDL work loop when registerEthernetInterface
+    // runs synchronously inside setCOMPANION_SKYWALK_IF_CREATE (ioctl 293).
+    return IOPMAckImplied;
+}
+
+SInt32 ItlLLWInterface::initBSDInterfaceParameters(ifnet_init_eparams *params, sockaddr_dl **lladdr)
+{
+    const SInt32 err = IO80211InfraInterface::initBSDInterfaceParameters(params, lladdr);
+    if (err == 0 && params) {
+        // XNU ifnet_init_eparams: uniqueid at +0x10 (const void *), uniqueid_len at +0x18 (uint32_t).
+        auto *raw = reinterpret_cast<uint8_t *>(params);
+        const void *uid = uniqueId;
+        const uint32_t uidLen = sizeof(uniqueId);
+        memcpy(raw + 0x10, &uid, sizeof(uid));
+        memcpy(raw + 0x18, &uidLen, sizeof(uidLen));
+    }
+    return err;
+}
+
+IOReturn ItlLLWInterface::processBSDCommand(struct __ifnet *interface, unsigned int cmd, void *data)
+{
+    // Match AppleBCMWLANLowLatencyInterface::processBSDCommand: reject Apple80211 ioctls on llw0.
+    if (cmd == 0x802069c8U || cmd == 0x802869c8U || cmd == 0xc02069c8U ||
+        cmd == 0xc02069c9U || cmd == 0xc02869c9U)
+        return EINVAL;
+    return IO80211InfraInterface::processBSDCommand(interface, cmd, data);
+}
+
+SInt32 ItlLLWInterface::setInterfaceEnable(bool enable)
+{
+    const SInt32 err = IO80211InfraInterface::setInterfaceEnable(enable);
+    if (enable) {
+        reportLinkStatus(3, 0x80);
+#if __IO80211_TARGET == __MAC_26_0
+        setLinkState(kIO80211NetworkLinkUp, 1, false, 0, 0);
+#else
+        setLinkState(kIO80211NetworkLinkUp, 1, false, 0);
+#endif
+    }
+    return err;
+}
+
+void ItlLLWInterface::updateMacAddress(const ether_addr &address)
+{
+    memcpy(localFrameAddress, &address, sizeof(localFrameAddress));
+    memcpy(uniqueId, &address, sizeof(localFrameAddress));
+    uniqueId[6] = 'l';
+    uniqueId[7] = 'l';
+}
+
+bool ItlLLWInterface::deliverDataFrame(const ItlAWDL::DataFrameView &view)
+{
+    if (!nativeStarted || !rxPool || !queueWorkLoop || !queueWorkLoop->inGate() || addedQueues < 4)
+        return false;
+    auto *pool = reinterpret_cast<ItlSkywalkPoolView *>(rxPool);
+    ItlSkywalkPacketView *packet = nullptr;
+    if (pool->allocatePacket(1, &packet, 1) != kIOReturnSuccess || !packet) {
+        ++rxAllocFail;
+        if (rxAllocFail == 1 || !(rxAllocFail % 16))
+            setProperty("ItlwmLLWRxAllocFail", rxAllocFail, 32);
+        return false;
+    }
+    const size_t wanted = 14 + view.ip.length;
+    const IOReturn prepared = packet->prepareWithQueue(packetQueues[2], 0, 0);
+    const bool ready = prepared == kIOReturnSuccess && packet->getPacketBufferCount() == 1 &&
+        packet->setDataLength(unsigned(wanted)) == kIOReturnSuccess && packet->getDataLength() == wanted;
+    if (!ready) {
+        ++rxPrepFail;
+        if (rxPrepFail == 1 || !(rxPrepFail % 16))
+            setProperty("ItlwmLLWRxPrepFail", rxPrepFail, 32);
+    } else if (auto *bytes = reinterpret_cast<uint8_t *>(packet->getDataVirtualAddress())) {
+        size_t written = 0;
+        if (ItlAWDL::copyDataEthernet(view, bytes, wanted, &written) == ItlAWDL::BuildResult::Ready &&
+            written == wanted) {
+            IOReturn delivered = itlPacketSetHeadroom(packet, 0);
+            if (delivered == kIOReturnSuccess)
+                delivered = itlPacketSetLinkHeaderLength(packet, 14);
+            if (delivered == kIOReturnSuccess)
+                delivered = itlRxEnqueue(packetQueues[3], &packet, 1, 0);
+            if (delivered == kIOReturnSuccess) {
+                ++rxDelivered;
+                if (rxDelivered == 1 || !(rxDelivered % 64))
+                    setProperty("ItlwmLLWRxDelivered", rxDelivered, 32);
+                return true;
+            }
+            ++rxQueueFail;
+            if (rxQueueFail == 1 || !(rxQueueFail % 16)) {
+                setProperty("ItlwmLLWRxQueueFail", rxQueueFail, 32);
+                setProperty("ItlwmLLWRxLastError", delivered, 32);
+            }
+        }
+        bzero(bytes, wanted);
+    }
+    packet->setDataLength(0);
+    packet->completeWithQueue(packetQueues[2], 0, 0);
+    pool->deallocatePacket(packet);
+    return false;
+}
+
+UInt32 ItlLLWInterface::acceptTransmit(IOSkywalkPacket *const *packets, UInt32 count)
+{
+    const uint32_t prevAccepted = txAccepted;
+    UInt32 accepted = 0;
+    for (; accepted < count && transmitDoneCount < transmitDoneCapacity; ++accepted) {
+        UInt32 length = 0;
+        const auto *bytes = itlPacketFrame(reinterpret_cast<ItlSkywalkPacketView *>(packets[accepted]), &length);
+        if (bytes && length >= 14 && parentAWDL && parentAWDL->enqueueLowLatencyTransmit(bytes, length)) {
+            ++txAccepted;
+        } else {
+            ++txDropped;
+        }
+        transmitDone[transmitDoneCount++] = packets[accepted];
+    }
+    txOffered += count;
+    if (txAccepted != prevAccepted && (txAccepted == 1 || !(txAccepted % 64))) {
+        setProperty("ItlwmLLWTxOffered", txOffered, 32);
+        setProperty("ItlwmLLWTxAccepted", txAccepted, 32);
+        setProperty("ItlwmLLWTxDropped", txDropped, 32);
+    }
+    return accepted;
+}
+
+bool ItlLLWInterface::serviceTransmit()
+{
+    if (transmitDoneCount && addedQueues > 1 && packetQueues[1]) {
+        const unsigned count = min(transmitDoneCount, 32U);
+        if (itlTxComplete(packetQueues[1], reinterpret_cast<void *const *>(transmitDone), count, 0) == kIOReturnSuccess) {
+            transmitDoneCount -= count;
+            memmove(transmitDone, transmitDone + count, transmitDoneCount * sizeof(transmitDone[0]));
+        }
+    }
+    return transmitDoneCount != 0;
+}
+
+void ItlLLWInterface::drainTransmitDone()
+{
+    if (!transmitDoneCount)
+        return;
+    if (addedQueues > 1 && packetQueues[1]) {
+        while (transmitDoneCount) {
+            const unsigned count = min(transmitDoneCount, 32U);
+            if (itlTxComplete(packetQueues[1], reinterpret_cast<void *const *>(transmitDone), count, 0) != kIOReturnSuccess)
+                break;
+            transmitDoneCount -= count;
+            memmove(transmitDone, transmitDone + count, transmitDoneCount * sizeof(transmitDone[0]));
+        }
+    }
+    transmitDoneCount = 0;
+}
+
+UInt32 ItlLLWInterface::handleTransmitSubmission(OSObject *owner, IOSkywalkTxSubmissionQueue *,
+                                                 IOSkywalkPacket *const *packets, UInt32 count, void *)
+{
+    if (auto *iface = OSDynamicCast(ItlLLWInterface, owner)) {
+        if (iface->dataTransmitEnabled)
+            return iface->acceptTransmit(packets, count);
+    }
+    return 0;
+}
+
+UInt32 ItlLLWInterface::handleReceiveSupply(OSObject *, IOSkywalkRxSubmissionQueue *,
+                                            IOSkywalkPacket *const *, UInt32, void *)
+{
+    return 0;
+}
+
+void ItlLLWInterface::releaseNetworkResources()
+{
+    // In the queues' work loop, like serviceTransmit and handleTransmitSubmission, so the two never run at once.
+    if (queueWorkLoop)
+        queueWorkLoop->runAction([](OSObject *owner, void*, void*, void*, void*) -> IOReturn {
+            auto *self = static_cast<ItlLLWInterface *>(owner);
+            self->nativeStarted = false;
+            self->dataTransmitEnabled = false;
+            if (self->addedQueues > 0 && self->packetQueues[0])
+                self->packetQueues[0]->disable();
+            self->drainTransmitDone();
+            return kIOReturnSuccess;
+        }, this);
+    else {
+        nativeStarted = false;
+        dataTransmitEnabled = false;
+        if (addedQueues > 0 && packetQueues[0])
+            packetQueues[0]->disable();
+        drainTransmitDone();
+    }
+    if (registrationAttempted) {
+        registrationAttempted = false;
+        deregisterEthernetInterface(0);
+    }
+    for (UInt32 i = addedQueues; i; --i) {
+        packetQueues[i - 1]->disable();
+        if (queueWorkLoop)
+            queueWorkLoop->removeEventSource(packetQueues[i - 1]);
+    }
+    addedQueues = 0;
+    for (auto &queue : packetQueues)
+        OSSafeReleaseNULL(queue);
+    OSSafeReleaseNULL(txPool);
+    OSSafeReleaseNULL(rxPool);
+    OSSafeReleaseNULL(queueWorkLoop);
+    parentAWDL = nullptr;
+}
+
+void ItlLLWInterface::stop(IOService *provider)
+{
+    const bool started = nativeStarted;
+    nativeStarted = false;
+    releaseNetworkResources();
+    if (started)
+        IO80211InfraInterface::stop(provider);
+}
+
+void ItlLLWInterface::free()
+{
+    if (nativeStarted)
+        stop(getProvider());
+    else
+        releaseNetworkResources();
+    IO80211InfraInterface::free();
+}
+
+IOReturn ItlLLWInterface::initializeNetwork(IO80211Controller *controller,
+                                            ItlAWDLInterface *parent,
+                                            IOWorkLoop *workLoop,
+                                            const ether_addr &address)
+{
+    auto fail = [this, controller](IOReturn result) {
+        stop(controller);
+        return result;
+    };
+    if (!controller || !parent || !workLoop || nativeStarted)
+        return kIOReturnBadArgument;
+    updateMacAddress(address);
+    parentAWDL = parent;
+    setInterfaceRole(2);
+#if __IO80211_TARGET != __MAC_14_4
+    itlSkywalkSetInterfaceId(this, 9);
+#endif
+    itlSkywalkSetLowLatencyEnabled(this, true);
+    itlSkywalkSetParentInterface(this, parent);
+#if __IO80211_TARGET != __MAC_14_4 && !defined(ITL_VENTURA)
+    ether_addr initMac = address;
+    itlSkywalkSetInitMacAddress(this, initMac);
+#endif
+    if (!attach(controller))
+        return kIOReturnError;
+    if (!IO80211InfraInterface::start(controller)) {
+        detach(controller);
+        return kIOReturnError;
+    }
+    nativeStarted = true;
+    queueWorkLoop = workLoop;
+    queueWorkLoop->retain();
+
+    const IOSkywalkPacketBufferPool::PoolOptions txOptions = {
+        512, 512, kItlAWDLPacketBufferSize, 1, 4096, 0, 0
+    };
+    const IOSkywalkPacketBufferPool::PoolOptions rxOptions = {
+        1024, 1024, kItlAWDLPacketBufferSize, 1, 4096, 0, 0
+    };
+#if __IO80211_TARGET == __MAC_15_2 || __IO80211_TARGET == __MAC_14_4 || defined(ITL_VENTURA)
+    UInt32 poolType = 1;
+#else
+    UInt32 poolType = 0;
+#endif
+    int requestedPoolType = -1;
+    if (PE_parse_boot_argn("itlawdlpooltype", &requestedPoolType, sizeof(requestedPoolType)) &&
+        requestedPoolType >= 0 && requestedPoolType <= 2)
+        poolType = UInt32(requestedPoolType);
+
+    txPool = IOSkywalkPacketBufferPool::withName("itlwm-llw-tx", this, poolType, &txOptions);
+    rxPool = IOSkywalkPacketBufferPool::withName("itlwm-llw-rx", this, poolType, &rxOptions);
+    if (!txPool || !rxPool)
+        return fail(kIOReturnNoMemory);
+
+    packetQueues[0] = itlMakeTxSubmission(txPool, 64, 0, this, handleTransmitSubmission, nullptr, 0);
+    packetQueues[1] = itlMakeTxCompletion(txPool, 64, 0, this, nullptr, nullptr, 0);
+    packetQueues[2] = itlMakeRxSubmission(rxPool, 128, 1, 0, this, handleReceiveSupply, nullptr, 0);
+    packetQueues[3] = itlMakeRxCompletion(rxPool, 128, 0, this, nullptr, nullptr, 0);
+    for (auto queue : packetQueues)
+        if (!queue)
+            return fail(kIOReturnNoMemory);
+
+    for (auto queue : packetQueues) {
+        IOReturn result = queueWorkLoop->addEventSource(queue);
+        if (result != kIOReturnSuccess)
+            return fail(result);
+        ++addedQueues;
+    }
+
+    IOSkywalkEthernetInterface::RegistrationInfo info = {};
+    if (!initRegistrationInfo(&info, 1, sizeof(info)))
+        return fail(kIOReturnBadArgument);
+    auto put32 = [&info](size_t offset, UInt32 value) {
+        memcpy(info.bytes + offset, &value, sizeof(value));
+    };
+    put32(0x0c, 3);
+    put32(0x14, 2);
+    put32(0x24, 0x80);
+    put32(0x28, 0x80);
+    const char *prefix = "llw";
+    memcpy(info.bytes + 0x30, &prefix, sizeof(prefix));
+    put32(0x38, 0);
+    const UInt16 headroom = 0x40;
+    memcpy(info.bytes + 0x3c, &headroom, sizeof(headroom));
+    put32(0x40, 4);
+    put32(0x48, 1500);
+    put32(0x4c, 1500);
+    memcpy(info.bytes + 0x108, &address, sizeof(address));
+
+    IOSkywalkPacketQueue *queues[4];
+    for (UInt32 i = 0; i < 4; ++i)
+        queues[i] = reinterpret_cast<IOSkywalkPacketQueue *>(packetQueues[i]);
+
+    registrationAttempted = true;
+    IOReturn result = registerEthernetInterface(&info, queues, 4, txPool, rxPool, 0);
+    if (result != kIOReturnSuccess)
+        return fail(result);
+
+    for (UInt32 i = 0; i < addedQueues; ++i)
+        packetQueues[i]->enable();
+    dataTransmitEnabled = true;
+    setRunningState(true);
+    reportLinkStatus(3, 0x80);
+    itlVirtualSetCompanionLLW(parent, this);
+#if __IO80211_TARGET != __MAC_14_4
+    itlSkywalkSetCompanionInterfaceId(this, itlSkywalkGetInterfaceId(parent));
+#endif
+    registerService();
+    return kIOReturnSuccess;
+}
+
+void ItlAWDLInterface::destroyCompanionLLW()
+{
+    ItlLLWInterface *llw = nullptr;
+    if (queueWorkLoop) {
+        queueWorkLoop->runAction([](OSObject *owner, void *out, void*, void*, void*) -> IOReturn {
+            auto *self = static_cast<ItlAWDLInterface *>(owner);
+            *static_cast<ItlLLWInterface **>(out) = self->companionLLW;
+            self->companionLLW = nullptr;
+            __atomic_store_n(&itlAWDLLlwActive, 0U, __ATOMIC_SEQ_CST);
+            return kIOReturnSuccess;
+        }, this, &llw);
+    } else {
+        llw = companionLLW;
+        companionLLW = nullptr;
+        __atomic_store_n(&itlAWDLLlwActive, 0U, __ATOMIC_SEQ_CST);
+    }
+    if (!llw)
+        return;
+    itlVirtualSetCompanionLLW(this, nullptr);
+    IOService *provider = llw->getProvider();
+    llw->stop(provider);
+    if (provider)
+        llw->detach(provider);
+    llw->release();
+    setProperty("ItlwmLLWActive", false);
+}
+
+IOReturn ItlAWDLInterface::setCOMPANION_SKYWALK_IF_CREATE(apple80211_companion_skywalk_if_create *data)
+{
+    if (!nativeState.accept || !itlAWDLLlwEnabled())
+        return unsupported("setCOMPANION_SKYWALK_IF_CREATE");
+    if (!data)
+        return kIOReturnBadArgument;
+    uint32_t op = 0;
+    memcpy(&op, reinterpret_cast<const uint8_t *>(data) + 4, sizeof(op));
+    if (op == 0) {
+        ++llwDestroyCalls;
+        setProperty("ItlwmLLWDestroyCalls", llwDestroyCalls, 32);
+        destroyCompanionLLW();
+        return kIOReturnSuccess;
+    }
+    if (op != 1)
+        return kIOReturnBadArgument;
+    ++llwCreateCalls;
+    setProperty("ItlwmLLWCreateCalls", llwCreateCalls, 32);
+    auto writeBsdName = [data](ItlLLWInterface *llw) {
+        char *dst = reinterpret_cast<char *>(data) + 8;
+        bzero(dst, 16);
+        if (const char *name = llw ? llw->getBSDName() : nullptr)
+            strlcpy(dst, name, 16);
+    };
+    if (companionLLW) {
+        writeBsdName(companionLLW);
+        return kIOReturnSuccess;
+    }
+    if (!ownerController || !queueWorkLoop)
+        return kIOReturnNotReady;
+    ItlLLWInterface *llw = new ItlLLWInterface;
+    if (!llw)
+        return kIOReturnNoMemory;
+    if (!llw->init()) {
+        llw->release();
+        return kIOReturnError;
+    }
+    ether_addr mac = {};
+    memcpy(&mac, localFrameAddress, sizeof(mac));
+    const IOReturn err = llw->initializeNetwork(ownerController, this, queueWorkLoop, mac);
+    if (err != kIOReturnSuccess) {
+        setProperty("ItlwmLLWLastError", err, 32);
+        if (IOService *provider = llw->getProvider())
+            llw->detach(provider);
+        llw->release();
+        return err;
+    }
+    writeBsdName(llw);
+    if (queueWorkLoop) {
+        queueWorkLoop->runAction([](OSObject *owner, void *arg, void*, void*, void*) -> IOReturn {
+            auto *self = static_cast<ItlAWDLInterface *>(owner);
+            self->companionLLW = static_cast<ItlLLWInterface *>(arg);
+            __atomic_store_n(&itlAWDLLlwActive, 1U, __ATOMIC_SEQ_CST);
+            return kIOReturnSuccess;
+        }, this, llw);
+    } else {
+        companionLLW = llw;
+        __atomic_store_n(&itlAWDLLlwActive, 1U, __ATOMIC_SEQ_CST);
+    }
+    setProperty("ItlwmLLWActive", true);
+    return kIOReturnSuccess;
+}
+
+IOReturn ItlAWDLInterface::setLLW_PARAMS(apple80211_llw_params *data)
+{
+    if (!nativeState.accept || !itlAWDLLlwEnabled())
+        return unsupported("setLLW_PARAMS");
+    if (!data)
+        return kIOReturnBadArgument;
+    memcpy(llwParamsStorage, data, sizeof(llwParamsStorage));
+    llwParamsStored = true;
+    ++llwParamsSets;
+    setProperty("ItlwmLLWParamsSets", llwParamsSets, 32);
+    itlAWDLTouchLlwTraffic();
+    return kIOReturnSuccess;
+}
+
+IOReturn ItlAWDLInterface::getLLW_PARAMS(apple80211_llw_params *data)
+{
+    if (!nativeState.accept || !itlAWDLLlwEnabled())
+        return unsupported("getLLW_PARAMS");
+    if (!data)
+        return kIOReturnBadArgument;
+    if (llwParamsStored)
+        memcpy(data, llwParamsStorage, sizeof(llwParamsStorage));
+    else
+        bzero(data, sizeof(llwParamsStorage));
+    return kIOReturnSuccess;
+}
+#endif
 
 void AirportItlwm::observeAWDLDataFrame(const uint8_t *frame, size_t length)
 {
@@ -2330,7 +2983,114 @@ IOReturn itlAWDLBuildSyncProbe(IOEthernetController *owner, mbuf_t *packet, uint
     auto *controller = OSDynamicCast(AirportItlwm, owner);
     return controller ? controller->buildAWDLSyncProbe(packet, nowUS) : kIOReturnNotReady;
 }
+
+// ItlIwx.cpp: the firmware's TX result for a sync frame that carried a unicast MI (or why it never went out).
+// The TX path may run outside the gate, so its results wait here (spinlock, no allocation) until the timer
+// below hands them to the AWDL interface on the watchdog work loop.
+struct ItlUmiTxResult { uint8_t peer[6]; bool acked; };
+static IOSimpleLock *itlUmiTxLock;
+static ItlUmiTxResult itlUmiTxQueue[8];
+static unsigned itlUmiTxHead, itlUmiTxCount, itlUmiTxDropped;
+static IOTimerEventSource *itlUmiStatusTimer;
+void itlAWDLUmiTxResult(IOEthernetController *, const uint8_t *peer, bool acked)
+{
+    IOSimpleLock *lock = itlUmiTxLock;
+    if (!peer || !lock)
+        return;
+    IOSimpleLockLock(lock);
+    if (itlUmiTxCount < nitems(itlUmiTxQueue)) {
+        ItlUmiTxResult &entry = itlUmiTxQueue[(itlUmiTxHead + itlUmiTxCount) % nitems(itlUmiTxQueue)];
+        memcpy(entry.peer, peer, sizeof(entry.peer));
+        entry.acked = acked;
+        ++itlUmiTxCount;
+    } else {
+        ++itlUmiTxDropped;
+    }
+    IOSimpleLockUnlock(lock);
+    itlAWDLUmiStatusKick();
+}
+
+static void itlUmiStatusFire(OSObject *owner, IOTimerEventSource *)
+{
+    auto self = OSDynamicCast(AirportItlwm, owner);
+    if (self)
+        self->postAWDLUmiStatus();   // moves the TX path's results, then posts
+}
+
+void itlAWDLUmiStatusKick()
+{
+    IOSimpleLock *lock = itlUmiTxLock;
+    if (!lock)
+        return;
+    IOTimerEventSource *timer = nullptr;
+    IOSimpleLockLock(lock);
+    timer = itlUmiStatusTimer;
+    if (timer)
+        timer->retain();
+    IOSimpleLockUnlock(lock);
+    if (timer) {
+        timer->setTimeoutUS(1);
+        timer->release();
+    }
+}
+
+// -itlpeercache: posts the indications for IO80211's cache requests just after its call returns (setPEER_CACHE_CONTROL
+// kicks it), on the watchdog work loop like runPeerCache. Without the timer (not yet created) the 0.4 s tick and the
+// watchdog still post them.
+static IOTimerEventSource *itlPeerCacheTimer;
+static void itlPeerCacheFire(OSObject *owner, IOTimerEventSource *)
+{
+    auto self = OSDynamicCast(AirportItlwm, owner);
+    if (!self || !self->fAWDLInterface)
+        return;
+    static_cast<ItlAWDLInterface *>(self->fAWDLInterface)->postPeerCacheIndications(true);
+}
+
+void itlAWDLPeerCacheKick()
+{
+    IOSimpleLock *lock = itlUmiTxLock;
+    if (!lock)
+        return;
+    IOTimerEventSource *timer = nullptr;
+    IOSimpleLockLock(lock);
+    timer = itlPeerCacheTimer;
+    if (timer)
+        timer->retain();
+    IOSimpleLockUnlock(lock);
+    if (timer) {
+        timer->setTimeoutUS(1);
+        timer->release();
+    }
+}
 #endif
+
+// On the watchdog work loop (its timer and watchdogAction): the TX path's queued UMI results go to the AWDL
+// interface, which posts them as event 0x45. Results with no interface are dropped, as IO80211 then has no peer.
+void AirportItlwm::postAWDLUmiStatus()
+{
+#if defined(ITL_AWDL_NATIVE)
+    ItlUmiTxResult due[nitems(itlUmiTxQueue)];
+    unsigned n = 0, dropped = 0;
+    if (IOSimpleLock *lock = itlUmiTxLock) {
+        IOSimpleLockLock(lock);
+        while (itlUmiTxCount && n < nitems(due)) {
+            due[n++] = itlUmiTxQueue[itlUmiTxHead];
+            itlUmiTxHead = (itlUmiTxHead + 1) % nitems(itlUmiTxQueue);
+            --itlUmiTxCount;
+        }
+        dropped = itlUmiTxDropped;
+        IOSimpleLockUnlock(lock);
+    }
+    if (!fAWDLInterface)
+        return;
+    auto *interface = static_cast<ItlAWDLInterface *>(fAWDLInterface);
+    for (unsigned i = 0; i < n; ++i)
+        interface->noteUnicastMIStatus(due[i].peer, due[i].acked);
+    interface->runUnicastMIStatus();
+    if (dropped)
+        setProperty("ItlwmAWDLUmiTxResultsDropped", dropped, 32);
+#endif
+}
 
 void AirportItlwm::teardownAWDLInterface()
 {
@@ -2350,12 +3110,8 @@ void AirportItlwm::releaseAll()
     // First, while the command gate the power calls use still exists.
     unregistPM();
     // The watchdog uses the HAL and the gate, both released below.
-    if (itlAwStartTimer) {
-        itlAwStartTimer->cancelTimeout();
-        if (fWatchdogWorkLoop)
-            fWatchdogWorkLoop->removeEventSource(itlAwStartTimer);
-        OSSafeReleaseNULL(itlAwStartTimer);
-    }
+    // Stop the watchdog first so watchdogAction cannot recreate itlUmiStatusTimer or itlPeerCacheTimer
+    // while they are being torn down below.
     if (watchdogTimer) {
         watchdogTimer->cancelTimeout();
         if (fWatchdogWorkLoop)
@@ -2363,6 +3119,43 @@ void AirportItlwm::releaseAll()
         watchdogTimer->release();
         watchdogTimer = NULL;
     }
+    if (itlAwStartTimer) {
+        itlAwStartTimer->cancelTimeout();
+        if (fWatchdogWorkLoop)
+            fWatchdogWorkLoop->removeEventSource(itlAwStartTimer);
+        OSSafeReleaseNULL(itlAwStartTimer);
+    }
+#if defined(ITL_AWDL_NATIVE)
+    {
+        IOTimerEventSource *umiTimer = nullptr;
+        IOTimerEventSource *peerTimer = nullptr;
+        if (IOSimpleLock *lock = itlUmiTxLock) {
+            IOSimpleLockLock(lock);
+            umiTimer = itlUmiStatusTimer;
+            itlUmiStatusTimer = nullptr;
+            peerTimer = itlPeerCacheTimer;
+            itlPeerCacheTimer = nullptr;
+            IOSimpleLockUnlock(lock);
+        } else {
+            umiTimer = itlUmiStatusTimer;
+            itlUmiStatusTimer = nullptr;
+            peerTimer = itlPeerCacheTimer;
+            itlPeerCacheTimer = nullptr;
+        }
+        if (umiTimer) {
+            umiTimer->cancelTimeout();
+            if (fWatchdogWorkLoop)
+                fWatchdogWorkLoop->removeEventSource(umiTimer);
+            umiTimer->release();
+        }
+        if (peerTimer) {
+            peerTimer->cancelTimeout();
+            if (fWatchdogWorkLoop)
+                fWatchdogWorkLoop->removeEventSource(peerTimer);
+            peerTimer->release();
+        }
+    }
+#endif
     OSSafeReleaseNULL(fWatchdogWorkLoop);
     teardownAWDLInterface();
 #ifdef AIRPORT_WCL
@@ -2721,6 +3514,37 @@ void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
 #if defined(ITL_AWDL_NATIVE)
     if (fAWDLInterface)
         static_cast<ItlAWDLInterface *>(fAWDLInterface)->runPeerCache();   // also from the AW-start timer
+    if (!itlUmiTxLock)   // kept for the kext's lifetime: the TX path may still hold it during teardown
+        itlUmiTxLock = IOSimpleLockAlloc();
+    if (!itlUmiStatusTimer && fWatchdogWorkLoop) {   // created once, from the watchdog
+        IOTimerEventSource *timer = IOTimerEventSource::timerEventSource(this, itlUmiStatusFire);
+        if (timer && fWatchdogWorkLoop->addEventSource(timer) == kIOReturnSuccess) {
+            if (IOSimpleLock *lock = itlUmiTxLock) {
+                IOSimpleLockLock(lock);
+                itlUmiStatusTimer = timer;
+                IOSimpleLockUnlock(lock);
+            } else {
+                itlUmiStatusTimer = timer;
+            }
+        } else {
+            OSSafeReleaseNULL(timer);
+        }
+    }
+    if (!itlPeerCacheTimer && fWatchdogWorkLoop) {   // created once, from the watchdog
+        IOTimerEventSource *timer = IOTimerEventSource::timerEventSource(this, itlPeerCacheFire);
+        if (timer && fWatchdogWorkLoop->addEventSource(timer) == kIOReturnSuccess) {
+            if (IOSimpleLock *lock = itlUmiTxLock) {
+                IOSimpleLockLock(lock);
+                itlPeerCacheTimer = timer;
+                IOSimpleLockUnlock(lock);
+            } else {
+                itlPeerCacheTimer = timer;
+            }
+        } else {
+            OSSafeReleaseNULL(timer);
+        }
+    }
+    postAWDLUmiStatus();   // fallback for a missed kick
 #endif
     if (!itlAwStartState) {   // started once, from the watchdog
         itlAwStartState = itlResFlag("-itlawstart", 0x1) ? 2 : 1;
