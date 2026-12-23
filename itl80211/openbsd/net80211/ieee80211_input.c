@@ -3429,6 +3429,7 @@ ieee80211_recv_addba_resp(struct ieee80211com *ic, mbuf_t m,
         return;
     }
     /* we got an ADDBA Response matching our request, stop timeout */
+    itlBaEvent('P', tid, (int)status * 10000 + (int)bufsz);
     timeout_del(&ba->ba_to);
     
     if (status != IEEE80211_STATUS_SUCCESS) {
@@ -3473,7 +3474,14 @@ ieee80211_addba_resp_accept(struct ieee80211com *ic,
     ba->ba_state = IEEE80211_BA_AGREED;
     ic->ic_stats.is_ht_tx_ba_agreements++;
     
-    ni->ni_qos_txseqs[tid] = ba->ba_winstart;
+    itlBaEvent('O', tid, ni->ni_qos_txseqs[tid]);   /* sequence counter before this accept */
+    itlBaEvent('W', tid, ba->ba_winstart);          /* the base the driver chose (queue ring index) */
+    /*
+     * itlwm_6g bit 16384: on 6 GHz keep the sequence numbers continuing from the SSC the ADDBA request announced
+     * instead of restarting them at the TX ring index (the peer's window starts at the announced SSC).
+     */
+    if (!((itlIwx6gMask & 16384) && IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)))
+        ni->ni_qos_txseqs[tid] = ba->ba_winstart;
     
     /* Reset ADDBA request interval. */
     ni->ni_addba_req_intval[tid] = 1;

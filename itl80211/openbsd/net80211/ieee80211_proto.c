@@ -1218,6 +1218,7 @@ ieee80211_addba_request(struct ieee80211com *ic, struct ieee80211_node *ni,
 		/* immediate BA */
 		ba->ba_params |= IEEE80211_ADDBA_BA_POLICY;
     
+    itlBaEvent('Q', tid, ssn);   /* SSC announced to the peer */
     if ((ic->ic_caps & IEEE80211_C_TX_AMPDU_SETUP_IN_HW) &&
         ic->ic_ampdu_tx_start != NULL) {
         int err = ic->ic_ampdu_tx_start(ic, ni, tid);

@@ -5883,6 +5883,7 @@ iwx_updatedtim(struct ieee80211com *ic)
 }
 
 // TX aggregation journal (ItlwmBaStats): what the BA path did on this association.
+static uint32_t itlBaTxLogged;   // first aggregated frames of an agreement whose SN/ring index went to ItlwmBaEv
 static uint32_t itlBaStarts, itlBaAllocQ, itlBaAllocErr, itlBaAggFrames, itlBaNotifs, itlBaTxed, itlBaDone, itlBaRate;
 static uint32_t itlBaPlainFrames, itlBaQueuedLast, itlBaTfdLast, itlBaRawNotifs;
 static struct iwx_softc *itlBaSc;
@@ -5969,6 +5970,7 @@ iwx_ba_task(void *arg)
                 goto out;
             }
             ++itlBaStarts;
+            itlBaTxLogged = 0;
             itlBaSc = sc;
             if ((qid = that->iwx_tvqm_alloc_txq(sc, tid, ba->ba_winstart)) < 0) {
                 ++itlBaAllocErr;
@@ -16214,6 +16216,11 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
             ba->ba_state == IEEE80211_BA_AGREED) {
             qid = sc->sc_tid_data[tid].qid;
             itlBaSc = sc;
+            if (itlBaTxLogged < 6 && qid < (int)nitems(sc->txq)) {
+                ++itlBaTxLogged;
+                itlBaEvent('T', tid, ((wh->i_seq[0] | (wh->i_seq[1] << 8)) >> 4) & 0xfff);   // 802.11 sequence number
+                itlBaEvent('I', 0, (int)sc->txq[qid].cur);                                    // TX ring write index
+            }
             if ((++itlBaAggFrames & 15) == 1)
                 itlBaUpdate();
         } else if (type == IEEE80211_FC0_TYPE_DATA && !IEEE80211_IS_MULTICAST(wh->i_addr1) && (++itlBaPlainFrames & 15) == 1)
