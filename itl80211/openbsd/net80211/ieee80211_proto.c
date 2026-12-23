@@ -1219,7 +1219,13 @@ ieee80211_addba_request(struct ieee80211com *ic, struct ieee80211_node *ni,
 		ba->ba_params |= IEEE80211_ADDBA_BA_POLICY;
     
     itlBaEvent('Q', tid, ssn);   /* SSC announced to the peer */
+    /*
+     * IEEE80211_C_TX_AMPDU_SETUP_IN_HW: the driver starts its aggregation queue and calls the agreement done without
+     * an ADDBA exchange over the air. An AP that has no agreement with us then answers our aggregates with empty
+     * Block Acks. itlwm_6g bit 32768: on 6 GHz do the normal exchange (ADDBA request, wait for the response).
+     */
     if ((ic->ic_caps & IEEE80211_C_TX_AMPDU_SETUP_IN_HW) &&
+        !((itlIwx6gMask & 32768) && IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)) &&
         ic->ic_ampdu_tx_start != NULL) {
         int err = ic->ic_ampdu_tx_start(ic, ni, tid);
         if (err && err != EBUSY) {
