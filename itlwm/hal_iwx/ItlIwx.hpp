@@ -313,6 +313,7 @@ public:
     int    iwx_mimo_enabled(struct iwx_softc *);
     static void    iwx_mac_ctxt_task(void *);
     static void    iwx_mcc_task(void *);
+    static void    iwx_fwdiag_task(void *);
     static void    iwx_chan_ctxt_task(void *);
     static void    iwx_updateprot(struct ieee80211com *);
     static void    iwx_updateslot(struct ieee80211com *);

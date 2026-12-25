@@ -13210,10 +13210,15 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
         const uint8_t fc0 = mbuf_len(m) ? mtod(m, const uint8_t *)[0] : 0;
         if ((fc0 & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA) {
             ++itlDbg.rxData;
+            itlFw.lastDataSec = itlFwSec;
+            if (mbuf_len(m) >= 2 && (mtod(m, const uint8_t *)[1] & IEEE80211_FC1_MORE_DATA))
+                ++itlFw.moreData;
             if (fc0 & 0x80)
                 ++itlDbg.rxQos;
-        } else if ((fc0 & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_MGT)
+        } else if ((fc0 & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_MGT) {
             ++itlDbg.rxMgmt;
+            itlFw.lastMgmtSec = itlFwSec;
+        }
         ++itlDbg.rxToNet;
     }
     ieee80211_inputm(IC2IFP(ic), m, ni, rxi, ml);
@@ -13944,6 +13949,7 @@ iwx_rx_tx_cmd_single(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
     int txfail;
     
     KASSERT(tx_resp->frame_count == 1, "tx_resp->frame_count == 1");
+    itlFwTxStatus((uint32_t)le16toh(tx_resp->status.status));
     {
         // Link journal (ItlwmTxStats): totals of single-frame TX completions and the last rate the firmware used.
         static uint32_t done, bad, retries;
@@ -14694,6 +14700,7 @@ iwx_rx_bmiss(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
     //        sizeof(*mbn), BUS_DMASYNC_POSTREAD);
     
     missed = le32toh(mbn->consec_missed_beacons_since_last_rx);
+    itlFwEvent('B', (int)missed, (int)le32toh(mbn->consec_missed_beacons));
     if (missed > ic->ic_bmissthres && ic->ic_mgt_timer == 0) {
         if (ic->ic_if.if_flags & IFF_DEBUG) {
             XYLog("%s: receiving no beacons from %s; checking if "
@@ -16649,6 +16656,111 @@ iwx_update_beacon_abort(struct iwx_softc *sc, struct iwx_node *in, int enable)
     return iwx_beacon_filter_send_cmd(sc, &cmd);
 }
 
+// ---- itlwm_diag (diagnostic build): bit 2 leave power save when the data path stalls, bit 4 never use power save.
+// Journals (ItlwmFw, ItlwmFwEv, ItlwmFwNtf, ItlwmFwTxSt, ItlwmFwSt) are always on and change no behaviour.
+static int itlFwCam;                      // 1: the power commands are sent without the power-save flags
+static struct iwx_softc *itlFwSc;         // the station's softc, for the once-a-second stall check
+static void itlDiagLoad()
+{
+    static bool loaded;
+    if (loaded)
+        return;
+    loaded = true;
+    uint32_t v = 0;
+    if (PE_parse_boot_argn("itlwm_diag", &v, sizeof(v)))
+        itlDiagMask = v;
+    if (itlDiagMask & 4)
+        itlFwCam = 1;
+}
+// Queue, ring and link state (ItlwmFwSt).
+void itlFwStateText(char *buf, size_t size)
+{
+    struct iwx_softc *sc = itlFwSc;
+    size_t l = 0;
+    buf[0] = '\0';
+    if (!sc)
+        return;
+    struct ieee80211com *ic = &sc->sc_ic;
+    l += snprintf(buf + l, size - l, "state=%d flags=%x aid=%d txTimer=%d rxCur=%d cam=%d |", (int)ic->ic_state,
+                  (unsigned)sc->sc_flags, ic->ic_bss ? (int)(ic->ic_bss->ni_associd & 0x3fff) : -1, sc->sc_tx_timer,
+                  (int)sc->rxq.cur, itlFwCam);
+    for (int i = 0; i < IWX_MAX_QUEUES && l + 40 < size; i++) {
+        const struct iwx_tx_ring *ring = &sc->txq[i];
+        if (ring->ring_count == 0 || (ring->cur == 0 && ring->queued == 0))
+            continue;
+        l += snprintf(buf + l, size - l, " q%d=cur%d/que%d/n%d", i, (int)ring->cur, (int)ring->queued,
+                      (int)ring->ring_count);
+    }
+}
+// Once a second from the driver's watchdog: decide whether the data path has stalled (we send, beacons arrive, no data
+// frame comes back for 6 s). The first time, with itlwm_diag bit 2, leave power save, and the journal says whether
+// data came back (R).
+void itlFwWatchTick()
+{
+    static uint32_t prevData, prevMgmt, prevTx, quiet, txInQuiet;
+    static bool stalled, probed;
+    struct iwx_softc *sc = itlFwSc;
+    itlDiagLoad();
+    if (!sc)
+        return;
+    struct ieee80211com *ic = &sc->sc_ic;
+    const bool dataNow = itlDbg.rxData != prevData, mgmtNow = itlDbg.rxMgmt != prevMgmt, txNow = itlTxDone != prevTx;
+    prevData = itlDbg.rxData; prevMgmt = itlDbg.rxMgmt; prevTx = itlTxDone;
+    if (ic->ic_state != IEEE80211_S_RUN || ic->ic_opmode != IEEE80211_M_STA) {
+        quiet = txInQuiet = 0;
+        stalled = false;
+        return;
+    }
+    if (dataNow) {
+        if (stalled) {
+            itlFwEvent('R', (int)quiet, probed ? 1 : 0);
+            stalled = false;
+        }
+        quiet = txInQuiet = 0;
+        return;
+    }
+    if (!mgmtNow)
+        return;               // no beacons either: not this failure
+    ++quiet;
+    if (txNow)
+        ++txInQuiet;
+    if (!stalled && quiet >= 6 && txInQuiet >= 3) {
+        stalled = true;
+        ++itlFw.stalls;
+        itlFw.stallSec = itlFwSec;
+        itlFwEvent('S', (int)quiet, (int)itlFw.timSet);
+        if ((itlDiagMask & 2) && !probed && !itlFwCam) {
+            probed = true;
+            ItlIwx *that = container_of(sc, ItlIwx, com);
+            that->iwx_add_task(sc, systq, &sc->fwdiag_task);
+        }
+    }
+}
+void ItlIwx::
+iwx_fwdiag_task(void *arg)
+{
+    struct iwx_softc *sc = (struct iwx_softc *)arg;
+    ItlIwx *that = container_of(sc, ItlIwx, com);
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                iwx_fwdiag_task(arg0);
+                return kIOReturnSuccess;
+            }, arg);
+        return;
+    }
+    if (sc->sc_flags & IWX_FLAG_SHUTDOWN)
+        return;
+    struct ieee80211com *ic = &sc->sc_ic;
+    if (ic->ic_state != IEEE80211_S_RUN || ic->ic_bss == NULL)
+        return;
+    itlFwCam = 1;
+    const int e1 = that->iwx_power_update_device(sc);
+    const int e2 = that->iwx_power_mac_update_mode(sc, (struct iwx_node *)ic->ic_bss);
+    ++itlFw.camSwitches;
+    itlFwEvent('C', e1, e2);
+}
+
 void ItlIwx::
 iwx_power_build_cmd(struct iwx_softc *sc, struct iwx_node *in,
                     struct iwx_mac_power_cmd *cmd)
@@ -16675,8 +16787,11 @@ iwx_power_build_cmd(struct iwx_softc *sc, struct iwx_node *in,
     keep_alive = roundup(keep_alive, 1000) / 1000;
     cmd->keep_alive_seconds = htole16(keep_alive);
     
-    if (ic->ic_opmode != IEEE80211_M_MONITOR)
+    itlDiagLoad();
+    if (ic->ic_opmode != IEEE80211_M_MONITOR && !itlFwCam)
         cmd->flags = htole16(IWX_POWER_FLAGS_POWER_SAVE_ENA_MSK);
+    itlFw.psMac = !!cmd->flags;
+    itlFwEvent('P', itlFw.psMac, 1);
 }
 
 int ItlIwx::
@@ -16707,8 +16822,11 @@ iwx_power_update_device(struct iwx_softc *sc)
     struct iwx_device_power_cmd cmd = { };
     struct ieee80211com *ic = &sc->sc_ic;
     
-    if (ic->ic_opmode != IEEE80211_M_MONITOR)
+    itlDiagLoad();
+    if (ic->ic_opmode != IEEE80211_M_MONITOR && !itlFwCam)
         cmd.flags = htole16(IWX_DEVICE_POWER_FLAGS_POWER_SAVE_ENA_MSK);
+    itlFw.psDev = !!cmd.flags;
+    itlFwEvent('P', itlFw.psDev, 0);
     
     return iwx_send_cmd_pdu(sc,
                             IWX_POWER_TABLE_CMD, 0, sizeof(cmd), &cmd);
@@ -24593,6 +24711,7 @@ iwx_stop(struct _ifnet *ifp)
     
     /* Cancel scheduled tasks and let any stale tasks finish up. */
     task_del(systq, &sc->init_task);
+    task_del(systq, &sc->fwdiag_task);
     iwx_del_task(sc, sc->sc_nswq, &sc->newstate_task);
     iwx_del_task(sc, systq, &sc->ba_task);
     iwx_del_task(sc, systq, &sc->mac_ctxt_task);
@@ -24965,6 +25084,7 @@ iwx_nic_error(struct iwx_softc *sc)
     uint32_t base;
     
     XYLog("%s: dumping device error log\n", DEVNAME(sc));
+    itlFwEvent('X', 0, 0);
     base = sc->sc_uc.uc_lmac_error_event_table[0];
     if (base < 0x400000) {
         XYLog("%s: Invalid error log pointer 0x%08x\n",
@@ -25180,6 +25300,8 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
         if (len < minsz || len > (IWX_RBUF_SIZE - offset))
             break;
         
+        itlFwNtf((uint32_t)code);
+        itlFwSc = sc;
         if (code == IWX_REPLY_RX_MPDU_CMD && ++nmpdu == 1) {
             /* Take mbuf m0 off the RX ring. */
             if (iwx_rx_addbuf(sc, IWX_RBUF_SIZE, sc->rxq.cur)) {
@@ -25499,6 +25621,7 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                 XYLog("%s: firmware error 0x%x, cmd 0x%x\n",
                       DEVNAME(sc), le32toh(resp->error_type),
                       resp->cmd_id);
+                itlFwEvent('E', (int)le32toh(resp->error_type), (int)resp->cmd_id);
                 break;
             }
                 
@@ -27967,6 +28090,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
     task_set(&sc->ba_task, iwx_ba_task, sc, "iwx_ba_task");
     task_set(&sc->mac_ctxt_task, iwx_mac_ctxt_task, sc, "iwx_mac_ctxt_task");
     task_set(&sc->mcc_task, iwx_mcc_task, sc, "iwx_mcc_task");
+    task_set(&sc->fwdiag_task, iwx_fwdiag_task, sc, "iwx_fwdiag_task");
     task_set(&sc->chan_ctxt_task, iwx_chan_ctxt_task, sc, "iwx_chan_ctxt_task");
     
     ic->ic_node_alloc = iwx_node_alloc;

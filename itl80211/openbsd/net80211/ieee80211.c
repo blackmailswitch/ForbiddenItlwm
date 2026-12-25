@@ -330,6 +330,10 @@ char itlRxStats[240];
 char itlBaStats[300];
 char itlBaEv[400];
 char itlSeries[800];   /* per-second TX/RX series published as ItlwmSeries */
+char itlFwEv[600];     /* firmware/link event ring published as ItlwmFwEv */
+uint32_t itlFwSec;     /* seconds since the driver started (set by the watchdog) */
+uint32_t itlDiagMask;  /* itlwm_diag boot-arg: 2 stall probe, 4 no power save */
+struct itl_fw itlFw;
 uint32_t itlTxDone, itlTxBad, itlTxRetr, itlTlcRateG;   /* cumulative TX completion counters and the last TLC rate */
 uint32_t itlTlcCap;   /* itlwm_tlc boot-arg as the rate code read it */
 struct itl_dbg itlDbg;
@@ -407,6 +411,85 @@ itlBaEvent(char c, int tid, int extra)
 		len -= drop;
 	}
 	memcpy(itlBaEv + len, tmp, n + 1);
+}
+
+/* Ring of firmware/link events (ItlwmFwEv): "<sec>:<tag><a>.<b> ". */
+void
+itlFwEvent(char tag, int a, int b)
+{
+	char tmp[32];
+	int n = snprintf(tmp, sizeof(tmp), "%u:%c%d.%d ", itlFwSec, tag, a, b);
+	size_t len = strlen(itlFwEv);
+	if (n <= 0 || n >= (int)sizeof(tmp))
+		return;
+	if (len + n >= sizeof(itlFwEv)) {
+		size_t drop = sizeof(itlFwEv) / 2;
+		memmove(itlFwEv, itlFwEv + drop, len - drop + 1);
+		len -= drop;
+	}
+	memcpy(itlFwEv + len, tmp, n + 1);
+}
+/* Count every firmware notification code seen (ItlwmFwNtf), with the last second it arrived. */
+void
+itlFwNtf(uint32_t code)
+{
+	int i;
+	for (i = 0; i < itlFw.nNtf; i++) {
+		if (itlFw.ntf[i].code == code) {
+			itlFw.ntf[i].n++;
+			itlFw.ntf[i].last = itlFwSec;
+			return;
+		}
+	}
+	if (itlFw.nNtf < ITL_FW_NTF) {
+		itlFw.ntf[itlFw.nNtf].code = code;
+		itlFw.ntf[itlFw.nNtf].n = 1;
+		itlFw.ntf[itlFw.nNtf].last = itlFwSec;
+		itlFw.nNtf++;
+	}
+}
+/* Count the TX completion status codes (ItlwmFwTxSt). */
+void
+itlFwTxStatus(uint32_t st)
+{
+	int i;
+	for (i = 0; i < itlFw.nTxSt; i++) {
+		if (itlFw.txst[i].code == st) {
+			itlFw.txst[i].n++;
+			itlFw.txst[i].last = itlFwSec;
+			return;
+		}
+	}
+	if (itlFw.nTxSt < ITL_FW_TXST) {
+		itlFw.txst[itlFw.nTxSt].code = st;
+		itlFw.txst[itlFw.nTxSt].n = 1;
+		itlFw.txst[itlFw.nTxSt].last = itlFwSec;
+		itlFw.nTxSt++;
+	}
+}
+/* part 0: link counters; 1: notification codes; 2: TX statuses. */
+void
+itlFwText(int part, char *buf, size_t size)
+{
+	int i;
+	size_t l = 0;
+	buf[0] = '\0';
+	if (part == 0) {
+		snprintf(buf, size, "sec=%u diag=%u ps=%d/%d camSw=%u stall=%u stallSec=%u dataSec=%u mgmtSec=%u moreData=%u "
+		    "tim: bcn=%u set=%u lastSet=%u lastBcn=%u aid=%u mc=%u dtimCnt=%u dtimPer=%u",
+		    itlFwSec, itlDiagMask, itlFw.psDev, itlFw.psMac, itlFw.camSwitches, itlFw.stalls, itlFw.stallSec,
+		    itlFw.lastDataSec, itlFw.lastMgmtSec, itlFw.moreData, itlFw.timBeacons, itlFw.timSet,
+		    itlFw.timLastSet, itlFw.timLastBeacon, itlFw.timAid, itlFw.timMcast, itlFw.timDtimCnt,
+		    itlFw.timDtimPer);
+		return;
+	}
+	if (part == 1) {
+		for (i = 0; i < itlFw.nNtf && l + 24 < size; i++)
+			l += snprintf(buf + l, size - l, "%x:%u@%u ", itlFw.ntf[i].code, itlFw.ntf[i].n, itlFw.ntf[i].last);
+		return;
+	}
+	for (i = 0; i < itlFw.nTxSt && l + 24 < size; i++)
+		l += snprintf(buf + l, size - l, "%x:%u@%u ", itlFw.txst[i].code, itlFw.txst[i].n, itlFw.txst[i].last);
 }
 struct itl6g_last_bss itl6gLast;
 

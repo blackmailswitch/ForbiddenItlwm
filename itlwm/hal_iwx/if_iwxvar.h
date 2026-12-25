@@ -620,6 +620,7 @@ struct iwx_softc {
     uint8_t            sc_chub_source;
     char               sc_chub_last_valid[3]; /* last real country (not ZZ/00) the firmware reported */
     struct task        mcc_task; /* re-read the regulatory profile after an MCC change by the firmware */
+    struct task        fwdiag_task; /* itlwm_diag bit 2: leave power save after a data stall */
 
 	bus_space_tag_t sc_st;
 	bus_space_handle_t sc_sh;

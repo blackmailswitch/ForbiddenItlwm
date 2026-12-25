@@ -1870,6 +1870,27 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
                 if (frm[1] > 3) {
                     dtim_count = frm[2];
                     dtim_period = frm[3];
+                    /*
+                     * Journal (ItlwmFw): is the AP holding frames for us? Only beacons of the BSS we are
+                     * associated to; the bit is our AID in the partial virtual bitmap.
+                     */
+                    if (isprobe == 0 && ic->ic_state == IEEE80211_S_RUN && ic->ic_bss != NULL &&
+                        IEEE80211_ADDR_EQ(wh->i_addr3, ic->ic_bss->ni_bssid) && frm[1] >= 4) {
+                        const unsigned aid = ic->ic_bss->ni_associd & 0x3fff;
+                        const unsigned off = (frm[4] >> 1) * 2;
+                        const unsigned idx = aid / 8;
+                        const unsigned blen = frm[1] - 3;
+                        ++itlFw.timBeacons;
+                        itlFw.timLastBeacon = itlFwSec;
+                        itlFw.timAid = aid;
+                        itlFw.timMcast = frm[4] & 1;
+                        itlFw.timDtimCnt = dtim_count;
+                        itlFw.timDtimPer = dtim_period;
+                        if (idx >= off && idx - off < blen && (frm[5 + idx - off] & (1 << (aid & 7)))) {
+                            ++itlFw.timSet;
+                            itlFw.timLastSet = itlFwSec;
+                        }
+                    }
                 }
                 break;
             case IEEE80211_ELEMID_VENDOR:

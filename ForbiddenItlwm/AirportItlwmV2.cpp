@@ -1911,6 +1911,9 @@ IOReturn ItlAWDLInterface::initializeNetwork(IO80211Controller *controller,
 }
 #endif
 
+void itlFwWatchTick();
+void itlFwStateText(char *buf, size_t size);
+
 IO80211VirtualInterface *AirportItlwm::createVirtualInterface(ether_addr *address, UInt role)
 {
 #if defined(ITL_AWDL_NATIVE)
@@ -2730,6 +2733,21 @@ void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
         setProperty("ItlwmRxStats", itlRxStats);
         setProperty("ItlwmBaStats", itlBaStats);
         setProperty("ItlwmBaEv", itlBaEv);
+        // Firmware/link journals of the diagnostic build (ItlwmFw*): see itlFwText in ieee80211.c and itlFwWatchTick.
+        {
+            static char fw[400];
+            ++itlFwSec;
+            itlFwWatchTick();
+            itlFwText(0, fw, sizeof(fw));
+            setProperty("ItlwmFw", fw);
+            setProperty("ItlwmFwEv", itlFwEv);
+            itlFwText(1, fw, sizeof(fw));
+            setProperty("ItlwmFwNtf", fw);
+            itlFwText(2, fw, sizeof(fw));
+            setProperty("ItlwmFwTxSt", fw);
+            itlFwStateText(fw, sizeof(fw));
+            setProperty("ItlwmFwSt", fw);
+        }
         itlDbgText(0, dbg, sizeof(dbg));
         setProperty("ItlwmDbgRx", dbg);
         itlDbgText(1, dbg, sizeof(dbg));
@@ -2752,7 +2770,7 @@ void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
             uint32_t tlc = 0;
             PE_parse_boot_argn("itlwm_tlc", &tlc, sizeof(tlc));
             size_t l = strlen(dbg);
-            snprintf(dbg + l, sizeof(dbg) - l, " tlc=%u rcode=%u", tlc, itlTlcCap);
+            snprintf(dbg + l, sizeof(dbg) - l, " tlc=%u rcode=%u diag=%u", tlc, itlTlcCap, itlDiagMask);
             setProperty("ItlwmMask", dbg);
         }
         // ItlwmSeries: one entry per second, oldest first: <sec>:<tx>/<retries>/<failed>/<rx mpdus> m<mcs>n<nss>w<width>

@@ -818,6 +818,24 @@ extern struct itl_dbg itlDbg;
 void itlDbgClassify(mbuf_t m, int tx);
 void itlDbgText(int part, char *buf, size_t size);
 void itlBaEvent(char c, int tid, int extra);
+extern char itlFwEv[600];
+extern uint32_t itlFwSec, itlDiagMask;
+#define ITL_FW_NTF 40
+#define ITL_FW_TXST 16
+struct itl_fw_code { uint32_t code, n, last; };
+struct itl_fw {
+	struct itl_fw_code ntf[ITL_FW_NTF], txst[ITL_FW_TXST];
+	int nNtf, nTxSt;
+	int psDev, psMac;   /* power-save flags the driver sent last (device command, MAC command) */
+	uint32_t camSwitches, stalls, stallSec, lastDataSec, lastMgmtSec, moreData;
+	uint32_t timBeacons, timSet, timLastSet, timLastBeacon, timAid, timMcast, timDtimCnt, timDtimPer;
+};
+extern struct itl_fw itlFw;
+void itlFwEvent(char tag, int a, int b);
+void itlFwNtf(uint32_t code);
+void itlFwTxStatus(uint32_t st);
+void itlFwText(int part, char *buf, size_t size);
+
 extern char itlBaStats[300];	/* TX aggregation journal published as ItlwmBaStats */
 extern uint32_t itlIwx6gMask;
 extern int ieee80211_6g_ba;	/* itlwm_6g bit 2048: treat 6 GHz HE nodes as block-ack capable (experiment, off by default) */
