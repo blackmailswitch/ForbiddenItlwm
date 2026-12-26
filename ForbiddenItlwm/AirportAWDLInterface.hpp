@@ -6,6 +6,8 @@
 #include "AWDLRequestedValue.hpp"
 #include "AWDLInactiveProtocol.hpp"
 #include <AWDLTxPass.hpp>
+#include <AWDLRealTime.hpp>
+#include <AWDLTidFlows.hpp>
 #include <AWDLPeerCache.hpp>
 #if defined(ITL_VENTURA)
 #include <AWDLPeerRssiLog.hpp>
@@ -27,6 +29,7 @@ public:
     // Caller retains this interface and holds the shared controller gate.
     // The copy owns every byte and does not activate the native transport.
     IOReturn copyFrameConfiguration(FrameConfiguration*);
+    bool copyFrameAddress(uint8_t *);
     void observeDataFrame(const uint8_t*, size_t);
     void acceptNativeRequests();
     // -itlpeercache (AWDLPeerCache.hpp): post the chip's indications for the cache requests IO80211 sent, then ask
@@ -38,7 +41,8 @@ public:
     // Under the shared gate. Completes accepted packets and reports whether work remains.
     bool serviceTransmit();
     // Under the shared gate. Prepared TLVs for a master indication frame, if any.
-    bool copyMasterIndication(uint8_t *, size_t, size_t *, const uint8_t *execSlots = nullptr);
+    bool copyMasterIndication(uint8_t *, size_t, size_t *, const uint8_t *execSlots = nullptr,
+                              uint8_t iwmChannel = 0);
     bool hasMasterIndication() const { return masterIndicationLength != 0; }
     // -itlawdlumi: macOS's one-shot unicast MI (setAWDL_OOB_REQUEST), taken once by the sync builder.
     bool takeUnicastMI(uint8_t *output, size_t capacity, size_t *written, uint8_t peer[6], uint64_t nowUS,
@@ -60,9 +64,10 @@ public:
     // nothing changes: no frame is taken to be put back.
     bool popTransmitFor(uint8_t *, size_t, size_t *, const uint8_t *destination, size_t maxLength);
     // Frames macOS has queued that the driver hasn't taken yet.
-    unsigned queuedTransmit() const { return transmitQueued + parkedQueued; }
+    unsigned queuedTransmit() const { return transmitQueued + urgentQueued + parkedQueued; }
     unsigned heldShortTransmit() const { return transmitHeldShort; }
-    bool enqueueLowLatencyTransmit(const uint8_t *bytes, size_t length);
+    uint8_t poppedPacketClass() const { return poppedClass; }   // of the frame the last of either returned
+    bool enqueueLowLatencyTransmit(const uint8_t *bytes, size_t length, uint8_t packetClass);
     bool hasCompanionLLW() const { return companionLLW != nullptr; }
     IOReturn initializeNetwork(IO80211Controller*, IOWorkLoop*, const ether_addr&);
     IOReturn receiveManagementFrame(IO80211Controller*, const uint8_t*, size_t, uint32_t, int32_t);
@@ -153,10 +158,10 @@ public:
     IOReturn setAWDL_OOB_SEC_PAYLOAD_REQUEST(apple80211_awdl_af_sec_payload_request*) ITL_PROTOCOL_OVERRIDE { return unsupported("setAWDL_OOB_SEC_PAYLOAD_REQUEST"); }
     IOReturn setLLW_PARAMS(apple80211_llw_params*) ITL_PROTOCOL_OVERRIDE;
     IOReturn setTX_RATE(apple80211_tx_rate*) ITL_PROTOCOL_OVERRIDE { return unsupported("setTX_RATE"); }
-    IOReturn setP2P_COEX_PROTECTION(apple80211_p2p_coex_protection*) ITL_PROTOCOL_OVERRIDE { return unsupported("setP2P_COEX_PROTECTION"); }
-    IOReturn setPSF_DWELL(apple80211_awdl_psf_dwell_params*) ITL_PROTOCOL_OVERRIDE { return unsupported("setPSF_DWELL"); }
+    IOReturn setP2P_COEX_PROTECTION(apple80211_p2p_coex_protection*) ITL_PROTOCOL_OVERRIDE;
+    IOReturn setPSF_DWELL(apple80211_awdl_psf_dwell_params*) ITL_PROTOCOL_OVERRIDE;
 #if __IO80211_TARGET != __MAC_14_4   // Sonoma's AWDL protocol has no setAWDL_CONFIG (62 methods, not 63)
-    IOReturn setAWDL_CONFIG(apple80211_awdl_config_request*) ITL_PROTOCOL_OVERRIDE { return unsupported("setAWDL_CONFIG"); }
+    IOReturn setAWDL_CONFIG(apple80211_awdl_config_request*) ITL_PROTOCOL_OVERRIDE;
 #endif
     IOReturn setAWDL_RTG_PEER_STATS_CONFIG(apple80211_rtg_peer_stats_cfg*) ITL_PROTOCOL_OVERRIDE { return unsupported("setAWDL_RTG_PEER_STATS_CONFIG"); }
 private:
@@ -190,7 +195,10 @@ private:
     UInt32 acceptTransmit(IOSkywalkPacket *const *, UInt32);
     // Only under the shared gate. Each frame is a copy, so no packet waits on the radio.
     // next/order: for parked frames only, the next parked frame of the same peer and when it was parked.
-    struct TransmitFrame { uint16_t length; uint16_t next; uint32_t order; uint8_t lowLatency; uint8_t bytes[1514]; };
+    // packetClass: macOS's class for the packet, which picks its TID (AWDLTidFlows.hpp).
+    struct TransmitFrame {
+        uint16_t length; uint16_t next; uint32_t order; uint8_t lowLatency; uint8_t packetClass; uint8_t bytes[1514];
+    };
     IO80211Controller *ownerController = nullptr;
     ItlLLWInterface *companionLLW = nullptr;
     uint8_t llwParamsStorage[0x2c] = {};
@@ -207,6 +215,14 @@ private:
     // can change (audit D03).
     size_t transmitFramesBytes = 0;
     unsigned transmitHead = 0, transmitQueued = 0, transmitDropped = 0, transmitAccepted = 0;
+    // Real-time packets (llw0's, and awdl0's in the video and voice classes) have their own queue, sent before the one
+    // above (AWDLRealTime.hpp).
+    static constexpr unsigned urgentFrameMax = 1024;
+    unsigned urgentFrameCount = 0;
+    TransmitFrame *urgentFrames = nullptr;
+    unsigned urgentHead = 0, urgentQueued = 0, urgentPeak = 0, urgentAccepted = 0, urgentDropped = 0;
+    bool queueTransmit(const uint8_t *bytes, size_t length, bool lowLatency, uint8_t packetClass = 0);
+    uint8_t poppedClass = 0;
     unsigned transmitHeldShort = 0;  // Short frames kept in order behind a paused or full aggregate queue.
     unsigned transmitPopped = 0, transmitHeldMark = 0;
     IOSkywalkPacket *transmitDone[transmitFrameCapacity] = {};
@@ -229,13 +245,21 @@ private:
     // middle leaves an empty slot (length 0) that is reused once the ring's head passes it. parkedUsed counts the
     // ring's slots in use, empty ones included; parkedQueued counts frames.
     static constexpr unsigned parkedPeerMax = 12;
-    struct ParkedPeer { uint8_t addr[6]; uint16_t first, last; uint32_t count; };
+    // Real-time frames come first in a peer's list; lastUrgent is the last of them, kNoFrame without any.
+    static constexpr uint16_t kNoFrame = 0xffff;
+    struct ParkedPeer { uint8_t addr[6]; uint16_t first, last, lastUrgent; uint32_t count; };
     ParkedPeer parkedPeerTable[parkedPeerMax] = {};
     unsigned parkedPeerCount = 0, parkedUsed = 0, parkedTableFull = 0;
     uint32_t parkedSerial = 0;
     bool dataTransmitEnabled = false;
     ItlAWDLNativeState nativeState;
     unsigned oobRequests = 0;
+    // Diagnostic acknowledgements, all off unless -itlawdliwmcoexprobe is set. The request layouts
+    // are not known, so nothing is read from the caller's buffer and nothing reaches the radio; the
+    // calls are only counted and published, to tell whether refusing them was what kept the AW from
+    // starting (ItlwmAWDLPsfDwellCalls / ItlwmAWDLP2PCoexCalls / ItlwmAWDLAwdlConfigCalls).
+    unsigned psfDwellCalls = 0;
+    unsigned p2pCoexCalls = 0, awdlConfigCalls = 0;
 #if __IO80211_TARGET != __MAC_14_4   // setMacAddress isn't a virtual on Sonoma
     unsigned addressSetCalls = 0;
 #endif
@@ -251,7 +275,7 @@ private:
     unsigned masterIndicationUpdates = 0, masterIndicationRejected = 0;
     // the latest unicast MI request (one slot; a newer request replaces an unsent one).
     bool buildMITLVs(const uint8_t *mi, size_t miLength, uint8_t *output, size_t capacity, size_t *written,
-                     const uint8_t *execSlots);
+                      const uint8_t *execSlots, uint8_t iwmChannel = 0);
     void storeUnicastMI(const apple80211_awdl_oob_request *);
     void publishUnicastMI();
     uint8_t umiBody[0x4b0] = {};

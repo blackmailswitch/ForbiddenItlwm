@@ -19,6 +19,7 @@
 #include "ItlNativeScan.hpp"
 // PEER_SLOT
 static void awdlPeerHoldFree(unsigned) {}   // held further-slot frames (none in these tests)
+static unsigned awdlFlowsDrop(unsigned) { return 0; }   // the other TIDs' queues (tests/awdl_tid_flows.py)
 #define htole32 OSSwapHostToLittleInt32
 #define htole16 OSSwapHostToLittleInt16
 #define IEEE80211_ADDR_COPY(dst, src) memcpy(dst, src, 6)
@@ -110,7 +111,7 @@ static struct {
 } awdlCoexSameChannelProbe;
 static int awdlCoexGeneration = 7, awdlCoexAddingGen = -1, awdlCoexRemovingGen = -1,
     awdlCoexBrokenGeneration = -1, awdlCoexPhyUncertainGen = -1,
-    awdlCoexWide80FailedGen = -1, awdlCoexPendingSlot = -1, awdlCoexBaGen, awdlTlcSlot0Rate,
+    awdlCoexWide80FailedGen = -1, awdlCoexPendingSlot = -1, awdlCoexBaGen,
     awdlCoexQueue = -1,
     awdlCoexTxSetupTried, awdlCoexPhyWidth, awdlCoexOwnWidth,
     awdlCoexPhyResult, awdlCoexMultiBindResult, awdlCoexMacResult, awdlCoexBindStatus,
@@ -127,6 +128,7 @@ static ieee80211_channel *awdlSchedSecondTuned;   // -itlschedsecond: reset by t
 static const char *awdlCoexMultiState;
 static ItlAWDL::PeerHandoff awdlCoexPeerHandoff;
 static ItlAWDL::CacheStations awdlCacheStations;
+static void awdlNoteDropped(const ItlAWDL::PeerSlot &) {}   // tests/awdl_multi_peer.py checks the real one
 static ItlAWDL::BaFilterState awdlCoexBaFilter;
 static uint8_t awdlCoexAddr[6], awdlCoexAddrInFirmware[6];
 static std::vector<std::string> events;

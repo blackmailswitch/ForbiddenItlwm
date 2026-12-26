@@ -13,6 +13,7 @@
 #endif
 #include <AWDLElection.hpp>
 #include <ItlInfraReport.hpp>
+#include "AutoUnlockRanging.hpp"
 
 // Build marker shown as ItlwmAWDLInterfaceBuild; tools/build.py sets it per macOS target.
 #ifndef ITL_FORBIDDEN_BUILD
@@ -69,6 +70,12 @@ volatile uint64_t itlAWDLUmiAtUS;
 // 1 while the companion low-latency interface (llw0 / Continuity Camera) is active.
 volatile uint32_t itlAWDLLlwActive;
 extern void itlAWDLTouchLlwTraffic();
+// ItlIwx.cpp: a real-time session (Sidecar, Universal Control, Continuity Camera) with a peer starts or ends, and all
+// of them end.
+extern void itlAWDLTrafficRegistration(const ItlAWDL::TrafficRegistration &);
+extern void itlAWDLTrafficRegistrationClear();
+extern bool itlAWDLSetLowLatency(const uint8_t *params, size_t length);
+extern void itlAWDLLowLatencyClear();
 static bool itlAWDLUmiOn()
 {
     static int cached = -1;
@@ -251,6 +258,25 @@ static ItlInfra::Roam itlRoam;
 // APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START on the AWDL interface at each extended AW of the follower's clock.
 extern bool itlAWDLAwStart(uint8_t *out36, uint64_t *nextInUS);
 extern bool itlAWDLAwEnd(uint8_t *out, size_t length);
+// The iwm backend has no scheduler, so it builds the same payloads from its PeerSchedule
+// clock and macOS's own channel plan (ItlIwm.cpp). It registers those builders at attach;
+// the iwx functions above stay the default.
+extern bool itlAWDLAwStartIwm(uint8_t *out36, uint64_t *nextInUS);
+extern bool itlAWDLAwEndIwm(uint8_t *out, size_t length);
+static bool (*itlAwStartBuilder)(uint8_t *, uint64_t *) = itlAWDLAwStart;
+static bool (*itlAwEndBuilder)(uint8_t *, size_t) = itlAWDLAwEnd;
+void itlAWDLBuildersUseIwm(bool use)
+{
+    itlAwStartBuilder = use ? itlAWDLAwStartIwm : itlAWDLAwStart;
+    itlAwEndBuilder = use ? itlAWDLAwEndIwm : itlAWDLAwEnd;
+}
+// True once the iwm backend registered its AW builders (ItlIwm.cpp attach). The changes made in
+// this shared file for iwm (posting AW events through the controller, the copyFrameConfiguration
+// diagnostic properties) are gated on it, so iwx and every default path stay exactly as before.
+static bool itlAWDLIwmActive()
+{
+    return itlAwStartBuilder == itlAWDLAwStartIwm;
+}
 static int itlAwStartState;   // 0 not read yet, 1 off, 2 on
 static IOTimerEventSource *itlAwStartTimer;
 static uint32_t itlAwStartPosted, itlAwStartIdle, itlAwStartWatch;
@@ -311,6 +337,9 @@ extern bool itlAWDLFlag(const char *name);
 extern bool itlAWDLDefaults();
 #include <AWDLManagementFrame.hpp>
 #include <AWDLLocalSchedule.hpp>
+#include <AWDLIwmTx.hpp>
+#include <IwmAWDLRoc.hpp>
+#include <AWDLChannels.hpp>
 #include <AWDLPeerProbe.hpp>
 #include <AWDLElection.hpp>
 // ItlIwx.cpp: the election result and clock our frames advertise; false when off.
@@ -352,6 +381,589 @@ extern void itlSkywalkSetCompanionInterfaceId(IO80211SkywalkInterface *, UInt32)
 
 IO80211WorkQueue *_fWorkloop;
 IOCommandGate *_fCommandGate;
+
+namespace AutoUnlockRanging {
+struct RssiEntry {
+    uint8_t mac[6];
+    int32_t rssi;
+    uint32_t channel;
+    uint64_t atUS;
+    bool valid;
+};
+
+static constexpr unsigned kRssiTableSize = 16U;
+static constexpr uint64_t kRssiMaxAgeUS = 20000000ULL;   // 20 s
+static constexpr int32_t kDefaultMinRssi = -68;          // ~2.5-3 m indoors
+
+static IOLock *sLock = nullptr;
+static IOService *sOwner = nullptr;
+static IOService *sLockOwner = nullptr;   // the instance that made sLock; only it may free it
+static bool sRequested = false;
+static bool sRangingActive = false;
+static uint32_t sEnableValue = 0;
+static uint32_t sAuthRole = 0;
+static uint16_t sAuthKeyLen = 0;
+static uint8_t sPeerMac[6] = {};
+static bool sPeerSeen = false;
+static int32_t sMinRssi = kDefaultMinRssi;
+static int32_t sLastPeerRssi = 0;
+static RssiEntry sRssiTable[kRssiTableSize] = {};
+static char sLast[128] = "none";
+static bool sAwWindowPosted = false;
+static IOTimerEventSource *sEmitTimer = nullptr;
+static uint8_t sPendingPeer[6] = {};
+static uint8_t sPendingEmit = 0;   // 0 none, 1 emit event 84, 2 emit event 85
+
+static uint32_t readU32(const void *base, size_t offset)
+{
+    uint32_t value = 0;
+    if (base)
+        memcpy(&value, static_cast<const uint8_t *>(base) + offset, sizeof(value));
+    return value;
+}
+
+static uint16_t readU16(const void *base, size_t offset)
+{
+    uint16_t value = 0;
+    if (base)
+        memcpy(&value, static_cast<const uint8_t *>(base) + offset, sizeof(value));
+    return value;
+}
+
+static void peerSuffix(const uint8_t *mac, char *out)
+{
+    snprintf(out, 10, "..:%02x:%02x", mac[4], mac[5]);
+}
+
+static void publish()
+{
+    if (ml_at_interrupt_context())
+        return;
+    IOLock *lock = sLock;
+    if (!lock)
+        return;
+    char peer[10] = "--";
+    char snapshot[200];
+    char last[sizeof(sLast)];
+    IOService *owner = nullptr;
+    IOLockLock(lock);
+    if (!sRequested || !sOwner) {
+        IOLockUnlock(lock);
+        return;
+    }
+    if (sPeerSeen)
+        peerSuffix(sPeerMac, peer);
+    snprintf(snapshot, sizeof(snapshot),
+             "active=%d enableValue=%u authRole=%u authKeyLen=%u minRssi=%d lastRssi=%d peer %s",
+             int(sRangingActive), sEnableValue, sAuthRole, unsigned(sAuthKeyLen),
+             int(sMinRssi), int(sLastPeerRssi), peer);
+    memcpy(last, sLast, sizeof(last));
+    last[sizeof(last) - 1] = 0;
+    owner = sOwner;
+    owner->retain();
+    IOLockUnlock(lock);
+    owner->setProperty("ItlwmRanging", snapshot);
+    owner->setProperty("ItlwmRangingLast", last);
+    owner->release();
+}
+
+bool enabled()
+{
+#if __IO80211_TARGET == __MAC_26_0
+    return __atomic_load_n(&sRequested, __ATOMIC_ACQUIRE) && itlAWDLBuildVerified();
+#else
+    return false;
+#endif
+}
+
+void init(IOService *owner)
+{
+#if __IO80211_TARGET != __MAC_26_0
+    (void)owner;
+    return;
+#else
+    if (sLock || sOwner || !owner)
+        return;
+    int value = 0;
+    if (!PE_parse_boot_argn("-itlawdlfakeranging", &value, sizeof(value)))
+        return;
+    int minRssi = kDefaultMinRssi;
+    if (PE_parse_boot_argn("itlrange_min_rssi", &minRssi, sizeof(minRssi))) {
+        if (minRssi < -120)
+            minRssi = -120;
+        else if (minRssi > -20)
+            minRssi = -20;
+    }
+    IOLock *lock = IOLockAlloc();
+    if (!lock)
+        return;
+    sLock = lock;
+    sLockOwner = owner;
+    sOwner = owner;
+    sMinRssi = int32_t(minRssi);
+    sLastPeerRssi = 0;
+    memset(sRssiTable, 0, sizeof(sRssiTable));
+    __atomic_store_n(&sRequested, true, __ATOMIC_RELEASE);
+    publish();
+#endif
+}
+
+void stop(IOService *owner)
+{
+    // IOKit can make and free a second instance while matching; that one must not end this one's session.
+    if (!owner || owner != sLockOwner)
+        return;
+    IOLock *lock = sLock;
+    IOTimerEventSource *timer = nullptr;
+    if (lock) {
+        IOLockLock(lock);
+        __atomic_store_n(&sRequested, false, __ATOMIC_RELEASE);
+        sPendingEmit = 0;
+        memset(sPendingPeer, 0, sizeof(sPendingPeer));
+        timer = sEmitTimer;
+        sEmitTimer = nullptr;
+        sRangingActive = false;
+        sEnableValue = 0;
+        sAuthRole = 0;
+        sAuthKeyLen = 0;
+        sPeerSeen = false;
+        sLastPeerRssi = 0;
+        memset(sPeerMac, 0, sizeof(sPeerMac));
+        memset(sRssiTable, 0, sizeof(sRssiTable));
+        sAwWindowPosted = false;
+        snprintf(sLast, sizeof(sLast), "none");
+        sOwner = nullptr;
+        IOLockUnlock(lock);
+    }
+    if (timer) {
+        timer->cancelTimeout();
+        if (_fWorkloop)
+            _fWorkloop->removeEventSource(timer);
+        OSSafeReleaseNULL(timer);
+    }
+}
+
+void cleanup(IOService *owner)
+{
+    if (!owner || owner != sLockOwner)
+        return;
+    stop(owner);
+    IOLockFree(sLock);
+    sLock = nullptr;
+    sLockOwner = nullptr;
+}
+
+void notePeerRssi(const uint8_t *mac, int32_t rssi, uint32_t channel)
+{
+    if (!enabled() || !sLock || !mac || rssi >= 0 || rssi < -120)
+        return;
+    const uint64_t now = itlAWDLUptimeUS();
+    IOLockLock(sLock);
+    unsigned slot = 0;
+    bool found = false;
+    uint64_t oldest = UINT64_MAX;
+    for (unsigned i = 0; i < kRssiTableSize; ++i) {
+        if (sRssiTable[i].valid && memcmp(sRssiTable[i].mac, mac, 6) == 0) {
+            slot = i;
+            found = true;
+            break;
+        }
+        if (!sRssiTable[i].valid) {
+            if (oldest != 0) {
+                slot = i;
+                oldest = 0;
+            }
+        } else if (sRssiTable[i].atUS < oldest) {
+            slot = i;
+            oldest = sRssiTable[i].atUS;
+        }
+    }
+    if (!found)
+        memcpy(sRssiTable[slot].mac, mac, 6);
+    sRssiTable[slot].rssi = rssi;
+    sRssiTable[slot].channel = channel;
+    sRssiTable[slot].atUS = now;
+    sRssiTable[slot].valid = true;
+    IOLockUnlock(sLock);
+}
+
+static bool postRangingMessage(IOService *controller, unsigned message, void *payload, unsigned long length)
+{
+    auto *owner = OSDynamicCast(AirportItlwm, controller);
+    if (!owner)
+        return false;
+    IO80211VirtualInterface *awdl = owner->awdlRangingInterface();
+    if (!awdl)
+        return false;
+    awdl->retain();
+#ifdef AIRPORT_WCL
+    auto *target = static_cast<IO80211SkywalkInterface *>(awdl);
+    owner->postMessage(target, message, payload, length, true);
+#else
+    awdl->postMessage(message, payload, length, true);
+#endif
+    awdl->release();
+    return true;
+}
+
+static size_t buildMeasurement(uint8_t *out, size_t capacity, const uint8_t *peer)
+{
+    if (capacity < 0x1c0)
+        return 0;
+    bzero(out, 0x1c0);
+    memcpy(out + 0x1a, peer, 6);
+    uint16_t flags = 0x0050;
+    memcpy(out + 0x1a8, &flags, sizeof(flags));
+    out[0x1b2] = 1;
+    out[0x1b3] = 1;
+    return 0x1c0;
+}
+
+static void emitMeasurement(IOService *controller, const uint8_t *peer)
+{
+    bool allow = false;
+    char suffix[10] = "--";
+    peerSuffix(peer, suffix);
+    const uint64_t now = itlAWDLUptimeUS();
+    IOLock *lock = sLock;
+    if (lock) {
+        IOLockLock(lock);
+        if (sMinRssi <= -120) {
+            allow = true;
+            snprintf(sLast, sizeof(sLast), "emit (gate off) peer %s", suffix);
+        } else {
+            bool matched = false;
+            int32_t matchedRssi = 0;
+            uint32_t matchedCh = 0;
+            bool hasLatest = false;
+            uint64_t latestAt = 0;
+            int32_t latestRssi = 0;
+            uint8_t latestMac[6] = {};
+            for (unsigned i = 0; i < kRssiTableSize; ++i) {
+                const RssiEntry &e = sRssiTable[i];
+                if (!e.valid || now < e.atUS || (now - e.atUS) > kRssiMaxAgeUS)
+                    continue;
+                if (e.atUS >= latestAt) {
+                    latestAt = e.atUS;
+                    latestRssi = e.rssi;
+                    memcpy(latestMac, e.mac, 6);
+                    hasLatest = true;
+                }
+                if (memcmp(e.mac, peer, 6) == 0) {
+                    matched = true;
+                    matchedRssi = e.rssi;
+                    matchedCh = e.channel;
+                }
+            }
+            if (matched) {
+                sLastPeerRssi = matchedRssi;
+                if (matchedRssi >= sMinRssi) {
+                    allow = true;
+                    snprintf(sLast, sizeof(sLast), "emit ok rssi=%d ch=%u >= %d peer %s",
+                             int(matchedRssi), matchedCh, int(sMinRssi), suffix);
+                } else {
+                    snprintf(sLast, sizeof(sLast), "blocked far rssi=%d ch=%u < %d peer %s",
+                             int(matchedRssi), matchedCh, int(sMinRssi), suffix);
+                }
+            } else if (hasLatest) {
+                char latestSuffix[10] = "--";
+                peerSuffix(latestMac, latestSuffix);
+                snprintf(sLast, sizeof(sLast), "blocked no-rssi (min %d) peer %s [latest %s rssi=%d]",
+                         int(sMinRssi), suffix, latestSuffix, int(latestRssi));
+            } else {
+                snprintf(sLast, sizeof(sLast), "blocked no-rssi (min %d) peer %s",
+                         int(sMinRssi), suffix);
+            }
+        }
+        IOLockUnlock(lock);
+    }
+    publish();
+    if (!allow)
+        return;
+    uint8_t payload[0x1c0];
+    size_t length = buildMeasurement(payload, sizeof(payload), peer);
+    postRangingMessage(controller, 85, payload, length);
+    // Match AppleBCMWLANCore::handleRangingEvent: NULL payload on event 85
+    // triggers IO80211RangingManagerExt::_rangingCompleted immediately instead
+    // of waiting for the 5-second session timeout.
+    postRangingMessage(controller, 85, nullptr, 0);
+}
+
+static void emitTimerFired(OSObject *owner, IOTimerEventSource *sender)
+{
+    (void)owner;
+    (void)sender;
+    IOLock *lock = sLock;
+    if (!lock)
+        return;
+    uint8_t state = 0;
+    uint8_t peer[6] = {};
+    IOService *target = nullptr;
+    IOTimerEventSource *timer = nullptr;
+    IOLockLock(lock);
+    if (sRequested && sOwner && sPendingEmit) {
+        state = sPendingEmit;
+        memcpy(peer, sPendingPeer, 6);
+        if (state == 1) {
+            sPendingEmit = 2;
+            if (sEmitTimer) {
+                timer = sEmitTimer;
+                timer->retain();
+            }
+        } else {
+            sPendingEmit = 0;
+        }
+        target = sOwner;
+        target->retain();
+    }
+    IOLockUnlock(lock);
+    if (!target)
+        return;
+    if (state == 1) {
+        uint8_t payload[20] = {};
+        uint32_t type = 1;
+        memcpy(payload, &type, sizeof(type));
+        memcpy(payload + 0x0c, peer, sizeof(peer));
+        postRangingMessage(target, 84, payload, sizeof(payload));
+        if (timer) {
+            bool rearm = false;
+            IOLockLock(lock);
+            rearm = sRequested && sOwner && sPendingEmit == 2;
+            IOLockUnlock(lock);
+            if (rearm)
+                timer->setTimeoutMS(15);
+            timer->release();
+        }
+    } else {
+        emitMeasurement(target, peer);
+    }
+    target->release();
+}
+
+static bool ensureEmitTimer()
+{
+    IOLock *lock = sLock;
+    if (!lock)
+        return false;
+    IOService *owner = nullptr;
+    IOLockLock(lock);
+    if (sEmitTimer) {
+        IOLockUnlock(lock);
+        return true;
+    }
+    if (!sRequested || !sOwner) {
+        IOLockUnlock(lock);
+        return false;
+    }
+    owner = sOwner;
+    owner->retain();
+    IOLockUnlock(lock);
+    if (!_fWorkloop) {
+        owner->release();
+        return false;
+    }
+    IOTimerEventSource *timer = IOTimerEventSource::timerEventSource(owner, emitTimerFired);
+    bool installed = false;
+    if (timer && _fWorkloop->addEventSource(timer) == kIOReturnSuccess) {
+        if (OSCompareAndSwapPtr(nullptr, timer, reinterpret_cast<void * volatile *>(&sEmitTimer)))
+            installed = true;
+        else
+            _fWorkloop->removeEventSource(timer);
+    }
+    if (timer && !installed)
+        timer->release();
+    if (installed) {
+        IOTimerEventSource *toRemove = nullptr;
+        IOLockLock(lock);
+        if (!sRequested || !sOwner) {
+            toRemove = sEmitTimer;
+            sEmitTimer = nullptr;
+            installed = false;
+        }
+        IOLockUnlock(lock);
+        if (toRemove) {
+            toRemove->cancelTimeout();
+            _fWorkloop->removeEventSource(toRemove);
+            toRemove->release();
+        }
+    }
+    owner->release();
+    return installed;
+}
+
+static void scheduleAuthNotifications(const uint8_t *peer)
+{
+    IOLock *lock = sLock;
+    if (!lock)
+        return;
+    IOLockLock(lock);
+    if (!sRequested || !sOwner) {
+        IOLockUnlock(lock);
+        return;
+    }
+    memcpy(sPendingPeer, peer, sizeof(sPendingPeer));
+    sPendingEmit = 1;
+    IOLockUnlock(lock);
+    if (!ensureEmitTimer()) {
+        IOLockLock(lock);
+        if (sPendingEmit == 1 && memcmp(sPendingPeer, peer, sizeof(sPendingPeer)) == 0)
+            sPendingEmit = 0;
+        IOLockUnlock(lock);
+        return;
+    }
+    IOTimerEventSource *timer = nullptr;
+    bool arm = false;
+    IOLockLock(lock);
+    if (sRequested && sOwner && sPendingEmit == 1 && memcmp(sPendingPeer, peer, sizeof(sPendingPeer)) == 0) {
+        timer = sEmitTimer;
+        if (timer)
+            timer->retain();
+        arm = true;
+    }
+    IOLockUnlock(lock);
+    if (timer) {
+        if (arm) {
+            timer->cancelTimeout();
+            timer->setTimeoutMS(15);
+        }
+        timer->release();
+    }
+}
+
+static bool emitAwWindowStart(IOService *controller)
+{
+    uint8_t payload[36] = {};
+    return postRangingMessage(controller, APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START, payload, sizeof(payload));
+}
+
+IOReturn handleEnable(IOService *controller, const void *data)
+{
+    if (!enabled() || !sLock)
+        return kIOReturnUnsupported;
+    if (!data)
+        return kIOReturnInvalid;
+    uint32_t enable = readU32(data, 4);
+    bool postAwStart = false;
+    char suffix[10] = "--";
+    IOLockLock(sLock);
+    sEnableValue = enable;
+    if (enable != 0) {
+        if (!sAwWindowPosted) {
+            sAwWindowPosted = true;
+            postAwStart = true;
+        }
+    } else {
+        sAwWindowPosted = false;
+        sPendingEmit = 0;
+        // Disabling also ends a session macOS didn't stop, as AppleBCMWLANCore::setRANGING_ENABLE does. Otherwise
+        // every later start is refused as "already active".
+        sRangingActive = false;
+    }
+    if (sPeerSeen)
+        peerSuffix(sPeerMac, suffix);
+    snprintf(sLast, sizeof(sLast), "enable=%u active=%d peer %s",
+             enable, int(sRangingActive), suffix);
+    IOLockUnlock(sLock);
+    if (postAwStart && !emitAwWindowStart(controller)) {
+        IOLockLock(sLock);
+        if (sEnableValue == enable && sAwWindowPosted)
+            sAwWindowPosted = false;
+        IOLockUnlock(sLock);
+    }
+    publish();
+    return kIOReturnSuccess;
+}
+
+IOReturn handleStart(IOService *controller, const void *data)
+{
+    (void)controller;
+    if (!enabled() || !sLock)
+        return kIOReturnUnsupported;
+    if (!data)
+        return kIOReturnInvalid;
+    const uint32_t start = readU32(data, 4);
+    const bool wantActive = start != 0;
+    uint32_t required = 0;
+    uint8_t peer[6] = {};
+    uint8_t channel = 0;
+    uint16_t bandwidth = 0;
+    uint32_t interval = 0;
+    uint16_t count = 0;
+    char suffix[10] = "--";
+    if (wantActive) {
+        required = readU32(data, 0x14);
+        memcpy(peer, static_cast<const uint8_t *>(data) + 0x32, sizeof(peer));
+        peerSuffix(peer, suffix);
+        channel = static_cast<const uint8_t *>(data)[0x38];
+        bandwidth = readU16(data, 0x3a);
+        interval = readU32(data, 0x88) & 0xffff;
+        if (interval == 0)
+            interval = 500;
+        count = readU16(data, 0x8a);
+        if (count == 0)
+            count = 128;
+    }
+    IOLockLock(sLock);
+    if (wantActive == sRangingActive) {
+        snprintf(sLast, sizeof(sLast), "%s refused: already %s",
+                 wantActive ? "start" : "stop", wantActive ? "active" : "inactive");
+        IOLockUnlock(sLock);
+        publish();
+        return kIOReturnBadArgument;
+    }
+    if (wantActive && required == 0) {
+        snprintf(sLast, sizeof(sLast), "start refused: required=0");
+        IOLockUnlock(sLock);
+        publish();
+        return kIOReturnInvalid;
+    }
+    if (wantActive) {
+        memcpy(sPeerMac, peer, sizeof(sPeerMac));
+        sPeerSeen = true;
+        snprintf(sLast, sizeof(sLast), "start chan=%u bw=%u int=%u cnt=%u peer %s",
+                 channel, bandwidth, interval, count, suffix);
+    } else {
+        sPendingEmit = 0;
+        snprintf(sLast, sizeof(sLast), "stop");
+    }
+    sRangingActive = wantActive;
+    IOLockUnlock(sLock);
+    publish();
+    return kIOReturnSuccess;
+}
+
+IOReturn handleAuthenticate(IOService *controller, const void *data)
+{
+    (void)controller;
+    if (!enabled() || !sLock)
+        return kIOReturnUnsupported;
+    if (!data)
+        return kIOReturnInvalid;
+    const uint32_t role = readU32(data, 4);
+    const uint16_t keyLen = readU16(data, 0x70);
+    uint8_t peer[6] = {};
+    memcpy(peer, static_cast<const uint8_t *>(data) + 0x22, sizeof(peer));
+    char suffix[10] = "--";
+    peerSuffix(peer, suffix);
+    IOLockLock(sLock);
+    sAuthRole = role;
+    sAuthKeyLen = keyLen;
+    if (keyLen == 0) {
+        snprintf(sLast, sizeof(sLast), "auth role=%u refused: no key", role);
+        IOLockUnlock(sLock);
+        publish();
+        return kIOReturnInvalid;
+    }
+    memcpy(sPeerMac, peer, sizeof(sPeerMac));
+    sPeerSeen = true;
+    snprintf(sLast, sizeof(sLast), "authRole=%u keyLen=%u peer %s", role, keyLen, suffix);
+    IOLockUnlock(sLock);
+    publish();
+    if (role == 3)
+        scheduleAuthNotifications(peer);
+    return kIOReturnSuccess;
+}
+} // namespace AutoUnlockRanging
 
 #if defined(ITL_AWDL_NATIVE)
 IOReturn ItlAWDLInterface::getAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *data)
@@ -426,8 +1038,14 @@ IOReturn ItlAWDLInterface::setAWDL_PEER_TRAFFIC_REGISTRATION(apple80211_awdl_pee
 {
     if (!nativeState.accept)
         return unsupported("setAWDL_PEER_TRAFFIC_REGISTRATION");
-    // Acknowledged only. Its embedded pointer is neither read nor kept.
-    return data ? kIOReturnSuccess : kIOReturnBadArgument;
+    if (!data)
+        return kIOReturnBadArgument;
+    // Acknowledged, as before, whatever it says. The peer, the service and start or end are read (AWDLRealTime.hpp);
+    // its embedded pointer is neither read nor kept.
+    ItlAWDL::TrafficRegistration registration;
+    if (ItlAWDL::parseTrafficRegistration(reinterpret_cast<const uint8_t *>(data), &registration))
+        itlAWDLTrafficRegistration(registration);
+    return kIOReturnSuccess;
 }
 
 // -itlpeercache: IO80211 asks the driver to keep an AWDL peer in the "firmware
@@ -1000,7 +1618,7 @@ static bool itlAWDLTwoStreams()
 }
 
 bool ItlAWDLInterface::copyMasterIndication(uint8_t *output, size_t capacity, size_t *written,
-                                            const uint8_t *execSlots)
+                                            const uint8_t *execSlots, uint8_t iwmChannel)
 {
     if (!masterIndicationLength || !output || !written || !capacity || !configurationLock)
         return false;
@@ -1012,14 +1630,14 @@ bool ItlAWDLInterface::copyMasterIndication(uint8_t *output, size_t capacity, si
     const size_t miLength = masterIndicationLength;
     memcpy(mi, masterIndication, miLength);
     IOLockUnlock(configurationLock);
-    const bool ok = buildMITLVs(mi, miLength, output, capacity, written, execSlots);
+    const bool ok = buildMITLVs(mi, miLength, output, capacity, written, execSlots, iwmChannel);
     IOFree(mi, sizeof(masterIndication));
     return ok;
 }
 
 // The MI TLVs for our frames from a template macOS built (its MI, or a unicast MI, -itlawdlumi).
 bool ItlAWDLInterface::buildMITLVs(const uint8_t *mi, size_t miLength, uint8_t *output, size_t capacity,
-                                   size_t *written, const uint8_t *execSlots)
+                                   size_t *written, const uint8_t *execSlots, uint8_t iwmChannel)
 {
     if (!mi || !miLength || !output || !written || !capacity)
         return false;
@@ -1032,16 +1650,18 @@ bool ItlAWDLInterface::buildMITLVs(const uint8_t *mi, size_t miLength, uint8_t *
     const bool exec = execSlots != nullptr;
     ItlAWDL::ElectionAdvert electAdvert{};
     ItlAWDL::Clock electClock = ItlAWDL::ownClock();
-    const bool elect = itlAWDLClockState(&electAdvert, &electClock);
+    const bool elect = !iwmChannel && itlAWDLClockState(&electAdvert, &electClock);
+    const uint8_t channel = iwmChannel ? iwmChannel : uint8_t(itlAWDLFixedChannel());
+    const bool twoStreams = !iwmChannel && itlAWDLTwoStreams();
     bool built = miLength && ItlAWDL::buildMasterIndicationTLVs(mi, miLength, localFrameAddress,
-                                                          scratch, capacity, &length, uint8_t(itlAWDLFixedChannel()),
-                                                          uint8_t(itlAWDLChannelClass()), itlAWDLTwoStreams(),
-                                                          execSlots, elect ? &electAdvert : nullptr);
+                                                          scratch, capacity, &length, channel,
+                                                          iwmChannel ? 0 : uint8_t(itlAWDLChannelClass()), twoStreams,
+                                                          execSlots, elect ? &electAdvert : nullptr, iwmChannel != 0);
     if (!built && (exec || elect)) {
         length = 0;
         built = miLength && ItlAWDL::buildMasterIndicationTLVs(mi, miLength, localFrameAddress,
-                                                          scratch, capacity, &length, uint8_t(itlAWDLFixedChannel()),
-                                                          uint8_t(itlAWDLChannelClass()), itlAWDLTwoStreams());
+                                                          scratch, capacity, &length, channel,
+                                                          uint8_t(itlAWDLChannelClass()), twoStreams);
     }
     if (built && length <= capacity) {
         memcpy(output, scratch, length);
@@ -1063,6 +1683,10 @@ IOReturn ItlAWDLInterface::setAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *da
     if (result == kIOReturnSuccess && nativeState.accept) {
         setProperty("ItlwmAWDLSyncEnabledRequested", data->enabled, 32);
         itlAWDLSyncOn = data->enabled ? 1 : 0;
+        if (!data->enabled) {
+            itlAWDLTrafficRegistrationClear();
+            itlAWDLLowLatencyClear();
+        }
         // The peer manager exists by now. Reject reasons are behind these flags.
         if (data->enabled && debugFlagsWanted && !debugFlagsSet) {
             debugFlagsSet = true;
@@ -1084,6 +1708,61 @@ IOReturn ItlAWDLInterface::setAWDL_SYNC_STATE(apple80211_awdl_sync_state *data)
         setProperty("ItlwmAWDLSyncStateRequested", data->state, 32);
     return result;
 }
+
+// Diagnostic acknowledgements. Off by default; -itlawdliwmcoexprobe turns all three on together
+// because none of them changes what reaches the radio, so there is nothing to tune separately.
+// setPSF_DWELL, setP2P_COEX_PROTECTION and setAWDL_CONFIG used to be refused outright
+// (kIOReturnUnsupported), and IO80211 never reports an "AW start event" on this driver, so the
+// refusals were one candidate explanation. Their record layouts are not known, so nothing is read
+// from the caller's buffer and nothing is applied to the radio: each request is only counted and
+// published (ItlwmAWDLPsfDwellCalls / ItlwmAWDLP2PCoexCalls / ItlwmAWDLAwdlConfigCalls), and the
+// effect is judged from the log ("Got AW start event") and from whether awdl0 carries the transfer.
+// Measured on the 9560 with the switch on: setP2P_COEX_PROTECTION arrives exactly once per boot,
+// setPSF_DWELL never arrives at all, and the AW start event still does not appear — so neither
+// refusal is what withholds the grant.
+static bool itlAWDLDiagAccept()
+{
+    static int cached = -1;
+    if (cached < 0) {
+        int dummy = 0;
+        cached = PE_parse_boot_argn("-itlawdliwmcoexprobe", &dummy, sizeof(dummy)) ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+IOReturn ItlAWDLInterface::setPSF_DWELL(apple80211_awdl_psf_dwell_params *data)
+{
+    if (!data)
+        return kIOReturnBadArgument;
+    if (!itlAWDLDiagAccept())
+        return unsupported("setPSF_DWELL");
+    ++psfDwellCalls;
+    setProperty("ItlwmAWDLPsfDwellCalls", psfDwellCalls, 32);
+    return kIOReturnSuccess;
+}
+
+// The Watch unlock (-itlawdlfakeranging) accepts it too.
+IOReturn ItlAWDLInterface::setP2P_COEX_PROTECTION(apple80211_p2p_coex_protection *)
+{
+    if (!itlAWDLDiagAccept())
+        return AutoUnlockRanging::enabled() ? kIOReturnSuccess : unsupported("setP2P_COEX_PROTECTION");
+    ++p2pCoexCalls;
+    setProperty("ItlwmAWDLP2PCoexCalls", p2pCoexCalls, 32);
+    return kIOReturnSuccess;
+}
+
+#if __IO80211_TARGET != __MAC_14_4   // Sonoma's AWDL protocol has no setAWDL_CONFIG
+IOReturn ItlAWDLInterface::setAWDL_CONFIG(apple80211_awdl_config_request *data)
+{
+    if (!data)
+        return kIOReturnBadArgument;
+    if (!itlAWDLDiagAccept())
+        return unsupported("setAWDL_CONFIG");
+    ++awdlConfigCalls;
+    setProperty("ItlwmAWDLAwdlConfigCalls", awdlConfigCalls, 32);
+    return kIOReturnSuccess;
+}
+#endif
 
 // macOS works out this Mac's AWDL schedule with Apple's own rules and hands it down here. The listener picks
 // its channel from what it hears instead (#17, #35, #68), so these are published to compare the two:
@@ -1185,13 +1864,32 @@ IOReturn ItlAWDLInterface::setAWDL_SYNC_FRAME_TEMPLATE(apple80211_awdl_sync_fram
 IOReturn ItlAWDLInterface::copyFrameConfiguration(FrameConfiguration *output)
 {
     if (!output) return kIOReturnBadArgument;
-    if (!configurationLock || !nativeStarted) return kIOReturnNotReady;
+    // iwm diagnostics only: counted on every frame configuration snapshot macOS asks for while
+    // bringing AWDL up; iwx keeps the upstream path with no per-frame properties.
+    const bool iwmDiag = itlAWDLIwmActive();
+    if (!configurationLock || !nativeStarted) {
+        if (iwmDiag) {
+            setProperty("ItlwmAWDLConfigSnapshotNativeStarted", nativeStarted);
+            setProperty("ItlwmAWDLConfigSnapshotHasLock", configurationLock != nullptr);
+            setProperty("ItlwmAWDLConfigSnapshotTemplateLength", uint32_t(0), 32);
+            setProperty("ItlwmAWDLConfigSnapshotParamsResult", uint32_t(kIOReturnNotReady), 32);
+            setProperty("ItlwmAWDLConfigSnapshotCopyResult", uint32_t(kIOReturnNotReady), 32);
+        }
+        return kIOReturnNotReady;
+    }
     IOLockLock(configurationLock);
     apple80211_awdl_sync_params parameters = {};
     const IOReturn status = requested_AWDL_SYNC_PARAMS.get(&parameters);
     const size_t length = frameTemplate.size();
     if ((status != kIOReturnSuccess && status != kIOReturnNotReady) || !length) {
         IOLockUnlock(configurationLock);
+        if (iwmDiag) {
+            setProperty("ItlwmAWDLConfigSnapshotNativeStarted", true);
+            setProperty("ItlwmAWDLConfigSnapshotHasLock", true);
+            setProperty("ItlwmAWDLConfigSnapshotTemplateLength", uint32_t(length), 32);
+            setProperty("ItlwmAWDLConfigSnapshotParamsResult", uint32_t(status), 32);
+            setProperty("ItlwmAWDLConfigSnapshotCopyResult", uint32_t(kIOReturnNotReady), 32);
+        }
         return kIOReturnNotReady;
     }
     // Both template replacement and requested settings use this same lock.
@@ -1204,7 +1902,24 @@ IOReturn ItlAWDLInterface::copyFrameConfiguration(FrameConfiguration *output)
         output->templateLength = length;
     }
     IOLockUnlock(configurationLock);
+    if (iwmDiag) {
+        setProperty("ItlwmAWDLConfigSnapshotNativeStarted", true);
+        setProperty("ItlwmAWDLConfigSnapshotHasLock", true);
+        setProperty("ItlwmAWDLConfigSnapshotTemplateLength", uint32_t(length), 32);
+        setProperty("ItlwmAWDLConfigSnapshotParamsResult", uint32_t(status), 32);
+        setProperty("ItlwmAWDLConfigSnapshotCopyResult", uint32_t(result), 32);
+    }
     return result;
+}
+
+bool ItlAWDLInterface::copyFrameAddress(uint8_t *address)
+{
+    if (!address || !configurationLock || !nativeStarted || !nativeState.accept)
+        return false;
+    IOLockLock(configurationLock);
+    memcpy(address, localFrameAddress, sizeof(localFrameAddress));
+    IOLockUnlock(configurationLock);
+    return true;
 }
 
 void ItlAWDLInterface::observeDataFrame(const uint8_t *frame, size_t length)
@@ -1432,36 +2147,50 @@ UInt32 ItlAWDLInterface::acceptTransmit(IOSkywalkPacket *const *packets, UInt32 
     UInt32 accepted = 0;
     for (; accepted < count && transmitDoneCount < transmitFrameCount; ++accepted) {
         UInt32 length = 0;
-        const auto *bytes = itlPacketFrame(reinterpret_cast<ItlSkywalkPacketView *>(packets[accepted]), &length);
-        bool queued = false;
-        if (bytes && length >= 14 && length <= sizeof(transmitFrames->bytes) && transmitFrames &&
-            transmitQueued < transmitFrameCount) {
-            auto &frame = transmitFrames[(transmitHead + transmitQueued) % transmitFrameCount];
-            memcpy(frame.bytes, bytes, length);
-            frame.length = uint16_t(length);
-            frame.lowLatency = 0;
-            ++transmitQueued;
-            queued = true;
-        }
-        if (!queued) ++transmitDropped;
+        auto *packet = reinterpret_cast<ItlSkywalkPacketView *>(packets[accepted]);
+        const auto *bytes = itlPacketFrame(packet, &length);
+        if (!bytes || !queueTransmit(bytes, length, false, uint8_t(itlPacketGetTrafficClass(packet) & 3)))
+            ++transmitDropped;
         transmitDone[transmitDoneCount++] = packets[accepted];
     }
     transmitAccepted += accepted;
     return accepted;
 }
 
-bool ItlAWDLInterface::enqueueLowLatencyTransmit(const uint8_t *bytes, size_t length)
+// Copies one Ethernet frame to the end of its queue: the real-time queue for llw0's frames and awdl0's video and voice
+// packets (realTimeFrame), the bulk queue for the rest. False when that queue is full or the frame isn't usable.
+bool ItlAWDLInterface::queueTransmit(const uint8_t *bytes, size_t length, bool lowLatency, uint8_t packetClass)
 {
-    if (!dataTransmitEnabled || !bytes || length < 14 || length > sizeof(transmitFrames->bytes) ||
-        !transmitFrames || transmitQueued >= transmitFrameCount) {
+    if (!transmitFrames || !bytes || length < 14 || length > sizeof(transmitFrames->bytes))
+        return false;
+    const bool urgent = urgentFrames && ItlAWDL::realTimeFrame(bytes, length, lowLatency, packetClass);
+    TransmitFrame *ring = urgent ? urgentFrames : transmitFrames;
+    const unsigned capacity = urgent ? urgentFrameCount : transmitFrameCount;
+    unsigned &queued = urgent ? urgentQueued : transmitQueued;
+    if (queued >= capacity) {
+        if (urgent)
+            ++urgentDropped;
+        return false;
+    }
+    auto &frame = ring[((urgent ? urgentHead : transmitHead) + queued) % capacity];
+    memcpy(frame.bytes, bytes, length);
+    frame.length = uint16_t(length);
+    frame.lowLatency = lowLatency;
+    frame.packetClass = packetClass;
+    ++queued;
+    if (urgent) {
+        ++urgentAccepted;
+        urgentPeak = max(urgentPeak, urgentQueued);
+    }
+    return true;
+}
+
+bool ItlAWDLInterface::enqueueLowLatencyTransmit(const uint8_t *bytes, size_t length, uint8_t packetClass)
+{
+    if (!dataTransmitEnabled || !queueTransmit(bytes, length, true, packetClass)) {
         ++transmitDropped;
         return false;
     }
-    auto &frame = transmitFrames[(transmitHead + transmitQueued) % transmitFrameCount];
-    memcpy(frame.bytes, bytes, length);
-    frame.length = uint16_t(length);
-    frame.lowLatency = 1;
-    ++transmitQueued;
     itlAWDLTouchLlwTraffic();
     return true;
 }
@@ -1470,7 +2199,7 @@ bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *wr
                                    const uint8_t *holdPayloadFor, bool holdEverySize, const ItlAWDL::TxPassList *pass,
                                    const ItlAWDL::TxPassList *holdList)
 {
-    ++transmitDepthBins[ItlAWDL::depthBin(transmitQueued + parkedQueued)];
+    ++transmitDepthBins[ItlAWDL::depthBin(transmitQueued + urgentQueued + parkedQueued)];
     // Whether a peer's unicast data waits now: the one peer the radio holds (holdPayloadFor), a further slot's
     // peer that can't take frames now (holdList, -itlawdlmultipeer), or, while the listener is on a second channel
     // (-itlschedsecond), every peer that isn't on that channel (pass).
@@ -1496,136 +2225,173 @@ bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *wr
             }
         }
     };
-    // The parked frames first: of the peers no longer held, the one whose frame was parked first, its oldest frame.
-    while (parkedQueued) {
-        int pick = -1;
-        uint32_t oldest = 0;
-        for (unsigned i = 0; i < parkedPeerCount; ++i) {
-            const uint32_t order = parkedFrames[parkedPeerTable[i].first].order;
-            if (!peerHeld(parkedPeerTable[i].addr) && (pick < 0 || int32_t(order - oldest) < 0)) {
-                pick = int(i);
-                oldest = order;
-            }
-        }
-        if (pick < 0)
-            break;
-        auto &peer = parkedPeerTable[pick];
-        const unsigned index = peer.first;
-        auto &frame = parkedFrames[index];
-        const auto result = frame.lowLatency
-            ? ItlAWDL::buildPlainDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
-                                                       transmitSequence, output, available, written)
-            : ItlAWDL::buildDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
-                                                  transmitSequence, output, available, written);
-        peer.first = frame.next;
-        if (!--peer.count) {
-            parkedPeerTable[pick] = parkedPeerTable[--parkedPeerCount];
-        }
-        frame.length = 0;   // an empty slot until the ring's head passes it
-        --parkedQueued;
-        while (parkedUsed && !parkedFrames[parkedHead].length) {
-            parkedHead = (parkedHead + 1) % parkedFrameCount;
-            --parkedUsed;
-        }
-        notePeer();
-        ++transmitPopped;
-        if (result == ItlAWDL::BuildResult::Ready) {
-            ++transmitSequence;
-            return true;
-        }
-        ++transmitDropped;
-    }
-    while (transmitQueued) {
-        const auto &frame = transmitFrames[transmitHead];
-        const auto result = frame.lowLatency
-            ? ItlAWDL::buildPlainDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
-                                                       transmitSequence, output, available, written)
-            : ItlAWDL::buildDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
-                                                  transmitSequence, output, available, written);
-        // Hold what is for the capped peer. With holdEverySize (iface160) that is every unicast data frame for
-        // it: a short frame let past would overtake the held packets of the same QUIC connection on the
-        // listener's unpaused queue, and QUIC counts overtaken packets as lost. Without it, only payload-sized
-        // frames, as on iface157 to iface159. Held frames are parked, in order, so the frames behind them for
-        // other peers still go; once some of its frames are parked, all of that peer's later ones join them.
-        // A peer held by the pass list (another channel) waits with every size: it isn't there to hear any. Group
-        // frames wait under their group address while the list is active, as the peers on the home channel would
-        // miss them; they're only ever parked then, so without a list they go as before.
-        const bool dataFrame = result == ItlAWDL::BuildResult::Ready && output[0] == 0x08;
-        const bool unicastData = dataFrame && !(output[4] & 1);
-        const bool held = (unicastData && holdPayloadFor && (holdEverySize || *written >= 1200) &&
-                           ItlAWDL::sameAddress(output + 4, holdPayloadFor)) ||
-            (unicastData && listHeld(output + 4)) || (dataFrame && pass && pass->holds(output + 4));
-        const int parkedAt = dataFrame && parkedQueued ? findParked(output + 4) : -1;
-        const bool behindParked = parkedAt >= 0;
-        if (held || behindParked) {
-            const bool shortFrame = *written < 1200;
-            // A frame held only by the pass list (another channel) may use half the ring: the rest stays for the
-            // home channel's own holds, so a visit can't fill it and stop awdl0 behind a held frame once home.
-            const bool passOnly = !(unicastData && holdPayloadFor && ItlAWDL::sameAddress(output + 4, holdPayloadFor)) &&
-                !(unicastData && listHeld(output + 4)) && pass && pass->holds(output + 4);
-            const bool roomForPass = !passOnly || parkedUsed < parkedFrameCount / 2;
-            if (parkedFrames && parkedUsed < parkedFrameCount && roomForPass &&
-                (behindParked || parkedPeerCount < parkedPeerMax)) {
-                const unsigned index = (parkedHead + parkedUsed) % parkedFrameCount;
-                auto &slot = parkedFrames[index];
-                slot.length = frame.length;
-                slot.next = 0xffff;
-                slot.order = ++parkedSerial;
-                slot.lowLatency = frame.lowLatency;
-                memcpy(slot.bytes, frame.bytes, frame.length);
-                if (behindParked) {
-                    auto &peer = parkedPeerTable[parkedAt];
-                    parkedFrames[peer.last].next = uint16_t(index);
-                    peer.last = uint16_t(index);
-                    ++peer.count;
-                } else {
-                    auto &peer = parkedPeerTable[parkedPeerCount++];
-                    memcpy(peer.addr, output + 4, sizeof(peer.addr));
-                    peer.first = peer.last = uint16_t(index);
-                    peer.count = 1;
+    // The parked frames: of the peers no longer held, the one whose frame was parked first, its oldest frame. A peer's
+    // real-time frames are the first of its list; `urgent` takes only those.
+    auto popParked = [&](bool urgent) -> bool {
+        while (parkedQueued) {
+            int pick = -1;
+            uint32_t oldest = 0;
+            for (unsigned i = 0; i < parkedPeerCount; ++i) {
+                if (urgent && parkedPeerTable[i].lastUrgent == kNoFrame)
+                    continue;
+                const uint32_t order = parkedFrames[parkedPeerTable[i].first].order;
+                if (!peerHeld(parkedPeerTable[i].addr) && (pick < 0 || int32_t(order - oldest) < 0)) {
+                    pick = int(i);
+                    oldest = order;
                 }
-                ++parkedUsed;
-                ++parkedQueued;
-                parkedPeak = max(parkedPeak, parkedQueued);
-                notePeer();
-                ++transmitParked;
-                if (shortFrame)
+            }
+            if (pick < 0)
+                break;
+            auto &peer = parkedPeerTable[pick];
+            const unsigned index = peer.first;
+            auto &frame = parkedFrames[index];
+            const auto result = frame.lowLatency
+                ? ItlAWDL::buildPlainDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
+                                                           transmitSequence, output, available, written)
+                : ItlAWDL::buildDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
+                                                      transmitSequence, output, available, written);
+            poppedClass = frame.packetClass;
+            if (peer.lastUrgent == index)
+                peer.lastUrgent = kNoFrame;   // that was the last of its real-time frames
+            peer.first = frame.next;
+            if (!--peer.count) {
+                parkedPeerTable[pick] = parkedPeerTable[--parkedPeerCount];
+            }
+            frame.length = 0;   // an empty slot until the ring's head passes it
+            --parkedQueued;
+            while (parkedUsed && !parkedFrames[parkedHead].length) {
+                parkedHead = (parkedHead + 1) % parkedFrameCount;
+                --parkedUsed;
+            }
+            notePeer();
+            ++transmitPopped;
+            if (result == ItlAWDL::BuildResult::Ready) {
+                ++transmitSequence;
+                return true;
+            }
+            ++transmitDropped;
+        }
+        return false;
+    };
+    // The real-time queue or the bulk one.
+    auto popRing = [&](bool urgent) -> bool {
+        TransmitFrame *const ring = urgent ? urgentFrames : transmitFrames;
+        const unsigned ringCount = urgent ? urgentFrameCount : transmitFrameCount;
+        unsigned &ringHead = urgent ? urgentHead : transmitHead;
+        unsigned &ringQueued = urgent ? urgentQueued : transmitQueued;
+        while (ringQueued) {
+            const auto &frame = ring[ringHead];
+            const auto result = frame.lowLatency
+                ? ItlAWDL::buildPlainDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
+                                                           transmitSequence, output, available, written)
+                : ItlAWDL::buildDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
+                                                      transmitSequence, output, available, written);
+            // Hold what is for the capped peer. With holdEverySize (iface160) that is every unicast data frame for
+            // it: a short frame let past would overtake the held packets of the same QUIC connection on the
+            // listener's unpaused queue, and QUIC counts overtaken packets as lost. Without it, only payload-sized
+            // frames, as on iface157 to iface159. Held frames are parked, in order, so the frames behind them for
+            // other peers still go; once some of its frames are parked, all of that peer's later ones join them.
+            // A peer held by the pass list (another channel) waits with every size: it isn't there to hear any. Group
+            // frames wait under their group address while the list is active, as the peers on the home channel would
+            // miss them; they're only ever parked then, so without a list they go as before.
+            const bool dataFrame = result == ItlAWDL::BuildResult::Ready && output[0] == 0x08;
+            const bool unicastData = dataFrame && !(output[4] & 1);
+            const bool held = (unicastData && holdPayloadFor && (holdEverySize || *written >= 1200) &&
+                               ItlAWDL::sameAddress(output + 4, holdPayloadFor)) ||
+                (unicastData && listHeld(output + 4)) || (dataFrame && pass && pass->holds(output + 4));
+            const int parkedAt = dataFrame && parkedQueued ? findParked(output + 4) : -1;
+            // A real-time frame may pass its peer's parked bulk frames, but not its parked real-time ones.
+            const bool behindParked = parkedAt >= 0 &&
+                (!urgent || parkedPeerTable[parkedAt].lastUrgent != kNoFrame);
+            if (held || behindParked) {
+                const bool shortFrame = *written < 1200;
+                // A frame held only by the pass list (another channel) may use half the ring: the rest stays for the
+                // home channel's own holds, so a visit can't fill it and stop awdl0 behind a held frame once home.
+                const bool passOnly = !(unicastData && holdPayloadFor && ItlAWDL::sameAddress(output + 4, holdPayloadFor)) &&
+                    !(unicastData && listHeld(output + 4)) && pass && pass->holds(output + 4);
+                const bool roomForPass = !passOnly || parkedUsed < parkedFrameCount / 2;
+                if (parkedFrames && parkedUsed < parkedFrameCount && roomForPass &&
+                    (parkedAt >= 0 || parkedPeerCount < parkedPeerMax)) {
+                    const unsigned index = (parkedHead + parkedUsed) % parkedFrameCount;
+                    auto &slot = parkedFrames[index];
+                    slot.length = frame.length;
+                    slot.next = kNoFrame;
+                    slot.order = ++parkedSerial;
+                    slot.lowLatency = frame.lowLatency;
+                    slot.packetClass = frame.packetClass;
+                    memcpy(slot.bytes, frame.bytes, frame.length);
+                    if (parkedAt >= 0) {
+                        auto &peer = parkedPeerTable[parkedAt];
+                        // Bulk goes to the end of the peer's list, real-time after its last real-time frame.
+                        const uint16_t after = urgent ? peer.lastUrgent : peer.last;
+                        uint16_t &link = after == kNoFrame ? peer.first : parkedFrames[after].next;
+                        slot.next = link;
+                        link = uint16_t(index);
+                        if (slot.next == kNoFrame)
+                            peer.last = uint16_t(index);
+                        if (urgent)
+                            peer.lastUrgent = uint16_t(index);
+                        ++peer.count;
+                    } else {
+                        auto &peer = parkedPeerTable[parkedPeerCount++];
+                        memcpy(peer.addr, output + 4, sizeof(peer.addr));
+                        peer.first = peer.last = uint16_t(index);
+                        peer.lastUrgent = urgent ? uint16_t(index) : kNoFrame;
+                        peer.count = 1;
+                    }
+                    ++parkedUsed;
+                    ++parkedQueued;
+                    parkedPeak = max(parkedPeak, parkedQueued);
+                    notePeer();
+                    ++transmitParked;
+                    if (shortFrame)
+                        ++transmitHeldShort;
+                    ringHead = (ringHead + 1) % ringCount;
+                    --ringQueued;
+                    continue;
+                }
+                if (parkedFrames && parkedUsed < parkedFrameCount)
+                    ++parkedTableFull;   // room in the ring, but every peer entry is taken
+                // No room to park it: it waits at the head, and what is behind it waits too, as before.
+                // Once per frame, not once per attempt: the pump asks again every millisecond.
+                if (shortFrame && transmitHeldMark != transmitPopped + 1) {
+                    transmitHeldMark = transmitPopped + 1;
                     ++transmitHeldShort;
-                transmitHead = (transmitHead + 1) % transmitFrameCount;
-                --transmitQueued;
-                continue;
+                }
+                return false;
             }
-            if (parkedFrames && parkedUsed < parkedFrameCount)
-                ++parkedTableFull;   // room in the ring, but every peer entry is taken
-            // No room to park it: it waits at the head, and what is behind it waits too, as before.
-            // Once per frame, not once per attempt: the pump asks again every millisecond.
-            if (shortFrame && transmitHeldMark != transmitPopped + 1) {
-                transmitHeldMark = transmitPopped + 1;
-                ++transmitHeldShort;
+            poppedClass = frame.packetClass;
+            ringHead = (ringHead + 1) % ringCount;
+            --ringQueued;
+            ++transmitPopped;
+            if (result == ItlAWDL::BuildResult::Ready) {
+                if (parkedQueued)
+                    ++transmitPassed;   // Went ahead of the held peer's frames.
+                ++transmitSequence;
+                return true;
             }
-            return false;
+            ++transmitDropped;
         }
-        transmitHead = (transmitHead + 1) % transmitFrameCount;
-        --transmitQueued;
-        ++transmitPopped;
-        if (result == ItlAWDL::BuildResult::Ready) {
-            if (parkedQueued)
-                ++transmitPassed;   // Went ahead of the held peer's frames.
-            ++transmitSequence;
-            return true;
-        }
-        ++transmitDropped;
-    }
-    return false;
+        return false;
+    };
+    // Real-time packets pass bulk data, parked or not, as they do through the Broadcom chip's queue per access
+    // category. Each kind keeps its own order, and a packet's kind comes from its socket, so a connection's packets
+    // never pass each other. Frames parked before this call still go before newer ones of their kind.
+    return popParked(true) || popRing(true) || popParked(false) || popRing(false);
 }
 
 bool ItlAWDLInterface::popTransmitFor(uint8_t *output, size_t available, size_t *written, const uint8_t *destination,
                                       size_t maxLength)
 {
-    if (!output || !written || !destination || parkedQueued || !transmitQueued)
+    if (!output || !written || !destination || parkedQueued || !(transmitQueued || urgentQueued))
         return false;
-    const auto &frame = transmitFrames[transmitHead];
+    const bool urgent = urgentQueued != 0;   // the queue popTransmit takes from next
+    const auto &frame = urgent ? urgentFrames[urgentHead] : transmitFrames[transmitHead];
     if (frame.length < 14 || !ItlAWDL::sameAddress(frame.bytes, destination))
+        return false;
+    // Only what goes on TID 0 may be packed with a TID 0 frame. Without the real-time queue (-itlawdlnortprio) every
+    // frame does.
+    if (urgentFrames && ItlAWDL::tidForClass(frame.packetClass, frame.lowLatency))
         return false;
     size_t length = 0;
     const auto result = frame.lowLatency
@@ -1636,8 +2402,14 @@ bool ItlAWDLInterface::popTransmitFor(uint8_t *output, size_t available, size_t 
     if (result != ItlAWDL::BuildResult::Ready || length > maxLength || output[0] != 0x08 || (output[4] & 1) ||
         !ItlAWDL::sameAddress(output + 4, destination))
         return false;   // left for popTransmit, which handles it as before (a bad one is dropped there)
-    transmitHead = (transmitHead + 1) % transmitFrameCount;
-    --transmitQueued;
+    if (urgent) {
+        urgentHead = (urgentHead + 1) % urgentFrameCount;
+        --urgentQueued;
+    } else {
+        transmitHead = (transmitHead + 1) % transmitFrameCount;
+        --transmitQueued;
+    }
+    poppedClass = frame.packetClass;
     ++transmitPopped;
     ++transmitSequence;
     *written = length;
@@ -1666,13 +2438,16 @@ bool ItlAWDLInterface::serviceTransmit()
         setProperty("ItlwmAWDLTxParkedPeak", parkedPeak, 32);
         setProperty("ItlwmAWDLTxParkTableFull", parkedTableFull, 32);
         setProperty("ItlwmAWDLTxPassedParked", transmitPassed, 32);
+        setProperty("ItlwmAWDLTxRealTime", urgentAccepted, 32);
+        setProperty("ItlwmAWDLTxRealTimePeak", urgentPeak, 32);
+        setProperty("ItlwmAWDLTxRealTimeDropped", urgentDropped, 32);
         if (auto *depths = OSData::withBytes(transmitDepthBins, sizeof(transmitDepthBins))) {
             setProperty("ItlwmAWDLTxDepthBins", depths);
             depths->release();
         }
     }
     const bool llwMore = companionLLW ? companionLLW->serviceTransmit() : false;
-    return transmitQueued || parkedQueued || transmitDoneCount || llwMore;
+    return transmitQueued || urgentQueued || parkedQueued || transmitDoneCount || llwMore;
 }
 
 UInt32 ItlAWDLInterface::rejectTransmit(OSObject *owner, IOSkywalkTxSubmissionQueue*,
@@ -1744,8 +2519,8 @@ void ItlAWDLInterface::releaseNetworkResources()
         }, this);
     else
         dataTransmitEnabled = false;
-    transmitQueued = 0;
-    transmitHead = 0;
+    transmitQueued = urgentQueued = 0;
+    transmitHead = urgentHead = 0;
     // The held peer's copies go with the queue they came from.
     parkedQueued = 0;
     parkedHead = 0;
@@ -1864,6 +2639,11 @@ void ItlAWDLInterface::free()
         IOFree(transmitFrames, transmitFramesBytes);
         transmitFrames = nullptr;
         transmitFramesBytes = 0;
+    }
+    if (urgentFrames) {
+        IOFree(urgentFrames, sizeof(TransmitFrame) * urgentFrameCount);
+        urgentFrames = nullptr;
+        urgentQueued = 0;
     }
     if (parkedFrames) {
         IOFree(parkedFrames, sizeof(TransmitFrame) * parkedFrameCount);
@@ -2082,6 +2862,17 @@ IOReturn ItlAWDLInterface::initializeNetwork(IO80211Controller *controller,
         transmitFrames = static_cast<TransmitFrame *>(IOMalloc(sizeof(TransmitFrame) * transmitFrameCount));
         if (transmitFrames)
             transmitFramesBytes = sizeof(TransmitFrame) * transmitFrameCount;
+        // The real-time queue, unless -itlawdlnortprio; without it every packet goes through the one above, as before.
+        if (urgentFrames) {
+            IOFree(urgentFrames, sizeof(TransmitFrame) * urgentFrameCount);
+            urgentFrames = nullptr;
+        }
+        urgentQueued = urgentHead = 0;
+        urgentFrameCount = min(transmitFrameCount, urgentFrameMax);
+        int noRealTime = 0;
+        if (transmitFrames && !PE_parse_boot_argn("-itlawdlnortprio", &noRealTime, sizeof(noRealTime)))
+            urgentFrames = static_cast<TransmitFrame *>(IOMalloc(sizeof(TransmitFrame) * urgentFrameCount));
+        setProperty("ItlwmAWDLTxRealTimeFrames", urgentFrames ? urgentFrameCount : 0, 32);
         // Room to park as many frames as the FIFO holds, up to parkedFrameMax. Without it a held frame waits at
         // the head as before.
         if (parkedFrames) {
@@ -2253,8 +3044,10 @@ UInt32 ItlLLWInterface::acceptTransmit(IOSkywalkPacket *const *packets, UInt32 c
     UInt32 accepted = 0;
     for (; accepted < count && transmitDoneCount < transmitDoneCapacity; ++accepted) {
         UInt32 length = 0;
-        const auto *bytes = itlPacketFrame(reinterpret_cast<ItlSkywalkPacketView *>(packets[accepted]), &length);
-        if (bytes && length >= 14 && parentAWDL && parentAWDL->enqueueLowLatencyTransmit(bytes, length)) {
+        auto *packet = reinterpret_cast<ItlSkywalkPacketView *>(packets[accepted]);
+        const auto *bytes = itlPacketFrame(packet, &length);
+        if (bytes && length >= 14 && parentAWDL &&
+            parentAWDL->enqueueLowLatencyTransmit(bytes, length, uint8_t(itlPacketGetTrafficClass(packet) & 3))) {
             ++txAccepted;
         } else {
             ++txDropped;
@@ -2580,6 +3373,7 @@ IOReturn ItlAWDLInterface::setLLW_PARAMS(apple80211_llw_params *data)
     memcpy(llwParamsStorage, data, sizeof(llwParamsStorage));
     llwParamsStored = true;
     ++llwParamsSets;
+    (void)itlAWDLSetLowLatency(llwParamsStorage, sizeof(llwParamsStorage));
     setProperty("ItlwmLLWParamsSets", llwParamsSets, 32);
     itlAWDLTouchLlwTraffic();
     return kIOReturnSuccess;
@@ -2633,8 +3427,11 @@ IOReturn AirportItlwm::receiveAWDLActionFrame(mbuf_t packet, size_t frameLength,
     auto *interface = static_cast<ItlAWDLInterface *>(fAWDLInterface);
     interface->retain();
     ++awdlManagementActive;
+    const auto *frameBytes = static_cast<const uint8_t *>(mbuf_data(packet));
+    if (frameLength >= 16)
+        AutoUnlockRanging::notePeerRssi(frameBytes + 10, rssi, channel);
     const auto result = interface->receiveManagementFrame(this,
-        static_cast<const uint8_t *>(mbuf_data(packet)), frameLength, channel, rssi);
+        frameBytes, frameLength, channel, rssi);
     if (result != kIOReturnSuccess)
         setProperty("ItlwmAWDLManagementLastError", static_cast<uint32_t>(result), 32);
     interface->release();
@@ -2646,7 +3443,42 @@ IOReturn AirportItlwm::receiveAWDLActionFrame(mbuf_t packet, size_t frameLength,
 #endif
 }
 
+bool AirportItlwm::copyAWDLIwmAddress(uint8_t *address)
+{
 #if defined(ITL_AWDL_NATIVE)
+    if (awdlInterfaceTest && _fWorkloop && _fWorkloop->inGate() && awdlManagementInputEnabled && fAWDLInterface)
+        return static_cast<ItlAWDLInterface *>(fAWDLInterface)->copyFrameAddress(address);
+#endif
+    return false;
+}
+
+#if defined(ITL_AWDL_NATIVE)
+bool itlAWDLIwmAddress(IOEthernetController *owner, uint8_t *address)
+{
+    auto *controller = OSDynamicCast(AirportItlwm, owner);
+    return controller && controller->copyAWDLIwmAddress(address);
+}
+
+// A stable snapshot of macOS's requested AWDL channel sequence for the iwm
+// auxiliary-channel scheduler. The sequence is advisory; iwm applies its own
+// firmware and host channel-permission masks before selecting a visit.
+bool itlAWDLIwmChannelPlan(uint8_t *channels, uint32_t *version)
+{
+    if (!channels || !version)
+        return false;
+    const uint32_t before = itlAWDLPlanVersion;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    memcpy(channels, itlAWDLPlanChannels, 16);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!before || (before & 1) || before != itlAWDLPlanVersion)
+        return false;
+    for (unsigned i = 0; i < 16; ++i)
+        if (channels[i] && !ItlAWDL::fixedScheduleChannel(channels[i]))
+            return false;
+    *version = before;
+    return true;
+}
+
 IOReturn itlAWDLReceiveAction(IOEthernetController *owner, mbuf_t packet, size_t frameLength, uint32_t channel, int32_t rssi)
 {
     auto *controller = OSDynamicCast(AirportItlwm, owner);
@@ -2659,7 +3491,10 @@ IOReturn itlAWDLReceiveAction(IOEthernetController *owner, mbuf_t packet, size_t
 
 // ItlIwx.cpp, -itlawdlframedump: keeps a copy of a built sync frame (AWDLFrameDump.hpp).
 extern void itlAWDLFrameDumpTx(const uint8_t *frame, size_t length, uint64_t nowUS);
-IOReturn AirportItlwm::buildAWDLSyncProbe(mbuf_t *packet, uint64_t nowUS)
+IOReturn AirportItlwm::buildAWDLSyncProbe(mbuf_t *packet, uint64_t nowUS, uint8_t iwmChannel, bool iwmRocMode,
+                                          uint64_t iwmRocEpoch,
+                                          uint8_t iwmRocFirst, uint8_t iwmRocSecond,
+                                          const uint8_t *iwmRocPlan)
 {
 #if defined(ITL_AWDL_NATIVE)
     static uint32_t awdlSyncMIBuilt, awdlSyncPSFBuilt, awdlSyncFallbackBuilt, awdlSyncMIWanted, awdlSyncMIMissing,
@@ -2689,7 +3524,22 @@ IOReturn AirportItlwm::buildAWDLSyncProbe(mbuf_t *packet, uint64_t nowUS)
     // Read the radio's schedule once per frame so TLV 18 and TLV 4 use the same snapshot and each MI is counted once.
     // Slots that can't be encoded fall back to the fixed schedule in both TLVs, never in only one of them.
     uint8_t execSlots[16];
-    bool exec = itlAWDLExecPlan(execSlots);
+    const bool rocPlanRequested = ItlIwmAWDL::rocSyncPlanRequested(iwmRocMode, iwmRocEpoch);
+    bool exec = !iwmChannel && !rocPlanRequested && itlAWDLExecPlan(execSlots);
+    if (rocPlanRequested) {
+        if (iwmRocPlan) {
+            if (!ItlAWDL::encodableSchedule(iwmRocPlan)) {
+                interface->release();
+                IODelete(snapshot, ItlAWDLInterface::FrameConfiguration, 1);
+                setProperty("ItlwmAWDLSyncProbeStage", "iwm-native-plan-invalid");
+                return kIOReturnBadArgument;
+            }
+            memcpy(execSlots, iwmRocPlan, sizeof(execSlots));
+        } else {
+            ItlIwmAWDL::rocTxSchedule(iwmRocFirst ? iwmRocFirst : iwmChannel, iwmRocSecond, execSlots);
+        }
+        exec = true;
+    }
     if (exec && !ItlAWDL::encodableSchedule(execSlots))
         exec = false;
     const uint8_t *execPlan = exec ? execSlots : nullptr;
@@ -2698,13 +3548,14 @@ IOReturn AirportItlwm::buildAWDLSyncProbe(mbuf_t *packet, uint64_t nowUS)
     // a unicast MI macOS asked for goes first, to its peer, and doesn't count as the MI turn.
     uint8_t umiPeer[6] = {};
     size_t umiLength = 0;
-    const bool isUMI = itlAWDLUmiPending && itlAWDLUmiGo &&
+    const bool isUMI = !iwmChannel && itlAWDLUmiPending && itlAWDLUmiGo &&
         interface->takeUnicastMI(snapshot->staticTLVs, sizeof(snapshot->staticTLVs), &umiLength, umiPeer, nowUS,
                                  execPlan);
     const bool wantMI = !isUMI && (itlAWDLForceMI || (awdlProbeSequence & 1));   // forced MI
     size_t miLength = isUMI ? umiLength : 0;
     const bool isMI = isUMI || (wantMI &&
-        interface->copyMasterIndication(snapshot->staticTLVs, sizeof(snapshot->staticTLVs), &miLength, execPlan));
+        interface->copyMasterIndication(snapshot->staticTLVs, sizeof(snapshot->staticTLVs), &miLength, execPlan,
+                                       iwmChannel));
     const bool isPSF = !isMI && !wantMI && interface->hasMasterIndication();
     if (isMI) {
         snapshot->templateLength = miLength;
@@ -2751,18 +3602,21 @@ IOReturn AirportItlwm::buildAWDLSyncProbe(mbuf_t *packet, uint64_t nowUS)
     }
     ItlAWDL::ElectionAdvert electAdvert{};
     ItlAWDL::Clock electClock = ItlAWDL::ownClock();
-    const bool elect = itlAWDLClockState(&electAdvert, &electClock);
-    if (valid && !isMI && awdlExtendFrames &&
+    const bool elect = !iwmChannel && itlAWDLClockState(&electAdvert, &electClock);
+    const uint8_t fixedChannel = iwmChannel ? iwmChannel : uint8_t(itlAWDLFixedChannel());
+    if (valid && !isMI && (awdlExtendFrames || iwmChannel) &&
         !ItlAWDL::extendWithPeerTLVs(snapshot->staticTLVs, &snapshot->templateLength,
-                                     sizeof(snapshot->staticTLVs), snapshot->address, uint8_t(itlAWDLFixedChannel()),
-                                     uint8_t(itlAWDLChannelClass()), itlAWDLTwoStreams(), exec ? execSlots : nullptr,
-                                     elect ? &electAdvert : nullptr))
+                                     sizeof(snapshot->staticTLVs), snapshot->address, fixedChannel,
+                                     iwmChannel ? 0 : uint8_t(itlAWDLChannelClass()), !iwmChannel && itlAWDLTwoStreams(),
+                                     execPlan,
+                                     elect ? &electAdvert : nullptr, iwmChannel != 0))
     {
         setProperty("ItlwmAWDLPeerTLVs", "not-added");
         ++awdlSyncPeerTLVsRefused;
+        if (iwmChannel)
+            valid = false;
     }
     uint8_t sync[73]; size_t syncLength = 0;
-    const uint8_t fixedChannel = uint8_t(itlAWDLFixedChannel());
     // Sync parameter flags: 0x1800, as every Apple device sends (2026-11-27/28 frame dumps: iPhone and a real Mac both
     // 0x1800; ours was 0x1000). macOS's IO80211 parser doesn't read this word (parseAwdlSyncParamsTlv), so any
     // effect is in the peer's firmware; bit 0x0800's meaning isn't known.
@@ -2774,6 +3628,8 @@ IOReturn AirportItlwm::buildAWDLSyncProbe(mbuf_t *packet, uint64_t nowUS)
     uint16_t clockInitialAW = 0;
     if (elect)
         ItlAWDL::clockEpoch(electClock, nowUS, &clockEpochUS, &clockInitialAW);
+    if (rocPlanRequested)
+        clockEpochUS = iwmRocEpoch;
     const auto schedule = ItlAWDL::buildLocalFixedSchedule(settings, clockEpochUS, nowUS, clockInitialAW,
         sync, sizeof(sync), &syncLength, exec ? execSlots : nullptr);
     mbuf_t result = nullptr;
@@ -2805,7 +3661,8 @@ IOReturn AirportItlwm::buildAWDLSyncProbe(mbuf_t *packet, uint64_t nowUS)
                     mbuf_maxlen(result), &length) == ItlAWDL::BuildResult::Ready) {
                 mbuf_setlen(result,length); mbuf_pkthdr_setlen(result,length);
                 *packet = result; error = kIOReturnSuccess;
-                itlAWDLFrameDumpTx(static_cast<const uint8_t *>(mbuf_data(result)), length, nowUS);
+                if (!iwmChannel)
+                    itlAWDLFrameDumpTx(static_cast<const uint8_t *>(mbuf_data(result)), length, nowUS);
                 // A unicast MI doesn't take a turn of the MI/PSF alternation (its sequence number is still new).
                 awdlProbeSequence = uint16_t((awdlProbeSequence + (isUMI ? 2 : 1)) & 4095);
                 if (isUMI)
@@ -2910,6 +3767,7 @@ IOReturn AirportItlwm::buildAWDLTransmit(mbuf_t *packet, const uint8_t *holdPayl
     interface->retain();
     const bool ready = interface->popTransmit(static_cast<uint8_t *>(mbuf_data(result)), mbuf_maxlen(result), &length, holdPayloadFor,
                                                  holdEverySize, pass, holdList);
+    const uint8_t packetClass = interface->poppedPacketClass();
     interface->release();
     if (!ready) {
         mbuf_freem(result);
@@ -2917,6 +3775,7 @@ IOReturn AirportItlwm::buildAWDLTransmit(mbuf_t *packet, const uint8_t *holdPayl
     }
     mbuf_setlen(result, length);
     mbuf_pkthdr_setlen(result, length);
+    (void)mbuf_set_traffic_class(result, mbuf_traffic_class_t(packetClass & 3));   // read by the pump (ItlIwx.cpp)
     *packet = result;
     return kIOReturnSuccess;
 }
@@ -2941,6 +3800,7 @@ IOReturn AirportItlwm::buildAWDLTransmitFor(mbuf_t *packet, const uint8_t *desti
     interface->retain();
     const bool ready = interface->popTransmitFor(static_cast<uint8_t *>(mbuf_data(result)), mbuf_maxlen(result), &length,
                                                  destination, maxLength);
+    const uint8_t packetClass = interface->poppedPacketClass();
     interface->release();
     if (!ready) {
         mbuf_freem(result);
@@ -2948,6 +3808,7 @@ IOReturn AirportItlwm::buildAWDLTransmitFor(mbuf_t *packet, const uint8_t *desti
     }
     mbuf_setlen(result, length);
     mbuf_pkthdr_setlen(result, length);
+    (void)mbuf_set_traffic_class(result, mbuf_traffic_class_t(packetClass & 3));   // read by the pump (ItlIwx.cpp)
     *packet = result;
     return kIOReturnSuccess;
 }
@@ -3062,6 +3923,28 @@ void itlAWDLPeerCacheKick()
         timer->release();
     }
 }
+
+IOReturn itlAWDLIwmBuildSyncProbe(IOEthernetController *owner, mbuf_t *packet, uint64_t nowUS, uint8_t channel)
+{
+    auto *controller = OSDynamicCast(AirportItlwm, owner);
+    if (!controller || !ItlAWDL::iwmSharedScheduleChannel(channel))
+        return kIOReturnBadArgument;
+    return controller->buildAWDLSyncProbe(packet, nowUS, channel, false, 0, 0, 0, nullptr);
+}
+
+IOReturn itlAWDLIwmBuildRocSync(IOEthernetController *owner, mbuf_t *packet, uint64_t nowUS,
+                                uint8_t channel, uint64_t epoch, uint8_t first, uint8_t second,
+                                const uint8_t *plan)
+{
+    auto *controller = OSDynamicCast(AirportItlwm, owner);
+    // epoch == 0 is the valid native-clock origin, not a missing request.
+    if (!controller || (channel != 6 && channel != 44 && channel != 149) ||
+        (first != 6 && first != 44 && first != 149) ||
+        (second && second != 6 && second != 44 && second != 149) ||
+        (plan && !ItlAWDL::encodableSchedule(plan)))
+        return kIOReturnBadArgument;
+    return controller->buildAWDLSyncProbe(packet, nowUS, channel, true, epoch, first, second, plan);
+}
 #endif
 
 // On the watchdog work loop (its timer and watchdogAction): the TX path's queued UMI results go to the AWDL
@@ -3107,6 +3990,7 @@ void AirportItlwm::teardownAWDLInterface()
 
 void AirportItlwm::releaseAll()
 {
+    AutoUnlockRanging::stop(this);
     // First, while the command gate the power calls use still exists.
     unregistPM();
     // The watchdog uses the HAL and the gate, both released below.
@@ -3291,6 +4175,38 @@ static void itlReportAWDLData(AirportItlwm *self)
 }
 
 // see itlAwStartState.
+// D6: the controller's postMessage can reject or silently drop AW events when called from the
+// driver's own work loop; count the outcomes so delivery loss is visible in one property.
+static uint32_t itlAwStartPostOK, itlAwStartPostFail, itlAwStartPostLastRC;
+static void itlAwStartCountRC(IOReturn rc)
+{
+    if (rc == kIOReturnSuccess)
+        ++itlAwStartPostOK;
+    else {
+        ++itlAwStartPostFail;
+        itlAwStartPostLastRC = rc;
+    }
+}
+
+#if defined(AIRPORT_WCL) || __IO80211_TARGET == __MAC_13_0
+// Only iwm routes the AW events through the controller: its builder runs on the driver's own
+// work loop and the kernel's peer manager only hears the controller-level postMessage (this is
+// what fixes "Did not get AW start event" on 9560). iwx stays on the interface's own postMessage.
+#define ITL_AW_POST(self, msg, data, len) do { \
+    if (itlAWDLIwmActive()) \
+        itlAwStartCountRC((self)->postMessage((self)->fAWDLInterface, (msg), (data), (len), false)); \
+    else if ((self)->fAWDLInterface) \
+        static_cast<ItlAWDLInterface *>((self)->fAWDLInterface)->postMessage((msg), (data), (len), false); \
+} while (0)
+#else
+// Sonoma's IO80211FamilyV2 headers expose no IO80211Controller postMessage(interface, ...)
+// overload, so post on the AWDL interface object directly there.
+#define ITL_AW_POST(self, msg, data, len) do { \
+    if ((self)->fAWDLInterface) \
+        static_cast<ItlAWDLInterface *>((self)->fAWDLInterface)->postMessage((msg), (data), (len), false); \
+} while (0)
+#endif
+
 static void itlAwStartFire(OSObject *owner, IOTimerEventSource *sender)
 {
     auto self = OSDynamicCast(AirportItlwm, owner);
@@ -3304,17 +4220,19 @@ static void itlAwStartFire(OSObject *owner, IOTimerEventSource *sender)
             static_cast<ItlAWDLInterface *>(self->fAWDLInterface)->runPeerCache();
     }
     // close the AW that just ended before opening the next one, as the chip does.
+    // AW events must reach IO80211AWDLPeerManager::reportDataPathEvents, which the kernel
+    // wires to IO80211Controller::postMessage (as AppleBCMWLANProximityInterface's producers
+    // do). Posting on the interface object alone stays in the interface's own dispatch and
+    // the peer manager never sees it - "Did not get AW start event" keeps storming.
     uint8_t end[40];
-    if (self->fAWDLInterface && itlAWDLAwEnd(end, sizeof(end)))
-        static_cast<ItlAWDLInterface *>(self->fAWDLInterface)->postMessage(APPLE80211_M_AWDL_AVAILABILITY_WINDOW_END, end,
-                                                                          sizeof(end), false);
-    if (self->fAWDLInterface && itlAWDLAwStart(ev, &next)) {
+    if (self->fAWDLInterface && itlAwEndBuilder(end, sizeof(end)))
+        ITL_AW_POST(self, APPLE80211_M_AWDL_AVAILABILITY_WINDOW_END, end, sizeof(end));
+    if (self->fAWDLInterface && itlAwStartBuilder(ev, &next)) {
         // D3: IO80211 samples the station's traffic from its AW-start handling (monitorInfraTraffic), so the
         // counts go in right before each AW start and every sample sees its own interval. A 1 s feed against
         // IO80211's ~1.049 s sample counted one interval twice about every 21 samples.
         ++itlInfraFeedsAw;
         self->reportInfraTraffic();
-        auto awdl = static_cast<ItlAWDLInterface *>(self->fAWDLInterface);
 #if defined(ITL_VENTURA)
         // Ventura 22H730: reportDataPathEvents' AW-start case copies the u32 at +0x04 into the peer manager's sync
         // state (ivars +0x4104; printState: 0 Stopped, 1 Master, 2 Slave, 3 NeMaster). actionFrameProcessInput drops
@@ -3331,13 +4249,13 @@ static void itlAwStartFire(OSObject *owner, IOTimerEventSource *sender)
             }
         }
 #endif
-        awdl->postMessage(APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START, ev, sizeof(ev), false);
+        ITL_AW_POST(self, APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START, ev, sizeof(ev));
         ++itlAwStartPosted;
         // D5: event 46 when the role changes, as the chip's master and slave events do.
         if (const uint32_t role = itlSyncRole.update(true, itlAWDLAwStartFollowing != 0)) {
             uint8_t payload[16] = {};
             memcpy(payload, &role, sizeof(role));
-            awdl->postMessage(46 /* sync role */, payload, sizeof(payload), false);
+            ITL_AW_POST(self, 46 /* sync role */, payload, sizeof(payload));
         }
     } else {
         ++itlAwStartIdle;
@@ -3562,6 +4480,9 @@ void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
         snprintf(aw, sizeof(aw), "posted %u idle %u; sync role posts %u (now %u: 1 master, 2 slave)", itlAwStartPosted,
                  itlAwStartIdle, itlSyncRole.posts, itlSyncRole.posted);
         setProperty("ITLAWDLAwStartPosts", aw);
+        char rc[96];
+        snprintf(rc, sizeof(rc), "ok %u fail %u last 0x%x", itlAwStartPostOK, itlAwStartPostFail, itlAwStartPostLastRC);
+        setProperty("ITLAWDLAwStartPostRC", rc);
     }
     if (itlAwdlStatsState == 2 && itlAwStartWatch % 5 == 0) {
         char st[160];
@@ -3610,6 +4531,7 @@ bool AirportItlwm::init(OSDictionary *properties)
 {
     XYLog("%s\n", __PRETTY_FUNCTION__);
     bool ret = super::init(properties);
+    AutoUnlockRanging::init(this);
     awdlSyncEnable = true;
     fAWDLInterface = nullptr;
     int awdlBootValue = 0;
@@ -4127,6 +5049,7 @@ void AirportItlwm::stop(IOService *provider)
 void AirportItlwm::free()
 {
     XYLog("%s\n", __PRETTY_FUNCTION__);
+    AutoUnlockRanging::cleanup(this);
     if (fHalService != NULL) {
         fHalService->release();
         fHalService = NULL;
@@ -4655,7 +5578,7 @@ getCARD_CAPABILITIES(OSObject *object,
         (1 << APPLE80211_CAP_AES_CCM) | (1 << APPLE80211_CAP_TKIP) : 0;
     cd->capabilities[1] &= ~(1 << (APPLE80211_CAP_WPA1 - 8));
     cd->capabilities[5] = 0x40; // Scan completion events.
-    /* Advertise SAE only with -itlwmwpa3; Apple80211Associate2 filters SAE on MFP + SAE bits. */
+    /* Advertise SAE unless -itlwmnowpa3 is set; Apple80211Associate2 filters SAE on MFP + SAE bits. */
     if (fHalService->get80211Controller()->ic_wpa3) {
         cd->capabilities[6] |= 0x01;
         /* WCL requires capability byte 9 bit 3 for SAE; airportd rejects otherwise. */
@@ -4692,6 +5615,10 @@ getCARD_CAPABILITIES(OSObject *object,
     // WCL uses this capability together with the BSS HE IE for PHY reporting.
     if (caps & IEEE80211_C_HE)
         cd->capabilities[17] |= 0x80;
+    if (AutoUnlockRanging::enabled()) {
+        cd->capabilities[7] |= static_cast<uint8_t>(AutoUnlockRanging::kCapsMask);
+        cd->capabilities[4] |= 0x01;
+    }
 #else
     cd->capabilities[2] = 0xFF; // BURST, WME, SHORT_GI_40MHZ, SHORT_GI_20MHZ, WOW, TSN, ?, ?
     cd->capabilities[3] = 0x2B;

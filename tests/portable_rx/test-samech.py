@@ -42,6 +42,7 @@ static bool awdlCoexAddrKnown=true,awdlCoexBaFilterOff=false,awdlCoexBaTxEnabled
 // -itlslotdiag is off in this harness; the MAC command only notes filter changes when it is on.
 static bool iwx_mld_api(const iwx_softc*){return false;}
 static bool awdlSlotDiag=false; static struct { void noteEvent(uint64_t,char,uint8_t){} } awdlSlotDiagState;
+static uint32_t awdlLowLatencySent,awdlLowLatencyBad,awdlLowLatencyErrors;static uint32_t awdlLowLatencyWanted(){return 0;}   // tests/awdl_low_latency.py
 static uint32_t awdlCoexToken=1;static unsigned awdlCoexFilter=3;
 static uint8_t awdlCoexAddr[6]={2,1,2,3,4,6},etherbroadcastaddr[6]={255,255,255,255,255,255};
 static ieee80211_channel own;static ieee80211_channel *awdlCoexOwnChan=&own;
@@ -56,6 +57,7 @@ static inline uint32_t iwx_reciprocal(uint32_t v){return v?0xffffffffU/v:0;}
 static bool controlWantedFlag=false,awdlCoexControlRxRestorePending=false;
 static uint64_t controlDeadline=0;
 static bool awdlControlReceiveProbeWanted(iwx_softc*,uint64_t now){return controlWantedFlag&&now<controlDeadline;}
+static void awdlLowLatencyFill(iwx_mac_ctx_cmd*,uint32_t word){assert(!word);}
 class ItlIwx {public:int awdlCoexMacSend(iwx_softc*,uint32_t);int baselineMacSend(iwx_softc*,uint32_t);void runFilterChange(iwx_softc*,bool,bool);int iwx_send_cmd_pdu(iwx_softc *s,int id,int flags,unsigned size,void *cmd){assert(id==IWX_MAC_CONTEXT_CMD && !flags && size==sizeof(iwx_mac_ctx_cmd));submitted=*static_cast<iwx_mac_ctx_cmd*>(cmd);if(injected==2)++s->sc_generation;if(injected==3)++awdlCoexToken;return injected==1?5:0;}};
 '''+helper+method+oldmethod+caller+r'''
 int main(){
@@ -192,4 +194,10 @@ a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib
 # The MLD listener's link counts as hearing everything on its channel (awdlCoexHearsAll), and each unicast data frame
 # is timed for its BSSID rule (iwx_mld_awdl.h).
 # Non-WCL (Sonoma/Ventura): nativeScan sets ic_native_scan_active so directed scan beacons/probe responses pass ch6/coex isolation (WCL path unchanged).
-a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='753d0b39c6d781a4ddf478932ed04f70bb2ca25c638b2dbef926fb38e8833d05'
+# ITLAWDLCoexDataRxTids: each unicast data frame to this Mac is counted by its TID (one counter before the checks;
+# every receive check and the hand-off are unchanged).
+# AWDLTidFlows.hpp: a peer's answer or DELBA for a send session on a TID beside 0 goes to that TID's flow (two blocks
+# in the management branch; every receive check and the hand-off are unchanged).
+# AWDLPeerSequences.hpp (#68): each device's channel sequence is kept from its action frame (one call; the time of the
+# last one heard is gone; every receive check and the hand-off are unchanged).
+a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='32c37fd23f127d84990523083aa4834b6f034e4469421b7e80c41996cb36113c'

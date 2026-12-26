@@ -156,6 +156,64 @@ int main() {
     assert(!tbl.add(0x00, extraAddr, irkLe));
     assert(tbl.count() == BTLEAdv::SwIrkTable::kCap);
 
+    // 8. FAL Command Completes: ours are swallowed (opcode 0x0000), bluetoothd's pass, in send order per opcode.
+    {
+        BTLEAdv::FalCommandQueue q {};
+        const uint8_t id[6] = {1, 2, 3, 4, 5, 6};
+        const uint8_t rpa[6] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+        // bluetoothd's 0x2011 already in flight, then ours, then bluetoothd's next one.
+        assert(q.push(BTLEAdv::kOpFalAdd, false, 100));
+        assert(q.push(BTLEAdv::kOpFalAdd, true, 110, 0, id, rpa));
+        assert(q.push(BTLEAdv::kOpFalRemove, true, 115, 0, id, rpa));
+        assert(q.push(BTLEAdv::kOpFalAdd, false, 120));
+        assert(q.oursPending() == 2);
+        BTLEAdv::FalCommandQueue::Item own {};
+        uint8_t st = 0xff;
+        uint8_t cc[6] = {0x0e, 0x04, 0x01, 0x11, 0x20, 0x00};
+        size_t len = 6;
+        assert(q.take(cc, &len, 130, &own, &st) == 1 && len == 6 && cc[3] == 0x11);   // bluetoothd's first
+        uint8_t cc2[6] = {0x0e, 0x04, 0x01, 0x11, 0x20, 0x07};
+        len = 6;
+        assert(q.take(cc2, &len, 131, &own, &st) == 2);                                // ours, refused
+        assert(len == 5 && cc2[1] == 3 && cc2[3] == 0 && cc2[4] == 0 && cc2[2] == 0x01);
+        assert(st == 0x07 && own.op == BTLEAdv::kOpFalAdd && memcmp(own.rpa, rpa, 6) == 0 && own.ours);
+        uint8_t cc3[6] = {0x0e, 0x04, 0x01, 0x12, 0x20, 0x00};
+        len = 6;
+        assert(q.take(cc3, &len, 132, &own, &st) == 2 && st == 0);                     // our remove
+        uint8_t cc4[6] = {0x0e, 0x04, 0x01, 0x11, 0x20, 0x00};
+        len = 6;
+        assert(q.take(cc4, &len, 133, &own, &st) == 1);                                // bluetoothd's second
+        assert(q.count == 0 && q.swallowed == 2 && q.refused == 1);
+        len = 6;
+        assert(q.take(cc4, &len, 134, &own, &st) == 0);                                // nothing queued: passes
+        uint8_t other[6] = {0x0e, 0x04, 0x01, 0x27, 0x20, 0x00};
+        len = 6;
+        assert(q.take(other, &len, 134, &own, &st) == 0);
+        // A send that failed leaves the queue; unanswered ones expire.
+        assert(q.push(BTLEAdv::kOpFalRemove, true, 200, 0, id, rpa));
+        q.dropNewest(BTLEAdv::kOpFalRemove, true);
+        assert(q.count == 0);
+        assert(q.push(BTLEAdv::kOpFalAdd, true, 300, 0, id, rpa));
+        q.expire(300 + BTLEAdv::FalCommandQueue::kExpiryNs + 1);
+        assert(q.count == 0 && q.expired == 1);
+        // Full: ours refused, bluetoothd's push out the oldest.
+        for (uint8_t i = 0; i < BTLEAdv::FalCommandQueue::kCap; ++i)
+            assert(q.push(BTLEAdv::kOpFalAdd, false, 400));
+        assert(!q.push(BTLEAdv::kOpFalAdd, true, 401, 0, id, rpa));
+        assert(q.push(BTLEAdv::kOpFalAdd, false, 401) && q.overflow == 1);
+        q.reset();
+        assert(q.count == 0 && q.swallowed == 2 && q.overflow == 1);
+        // clearFalEntryIf only undoes the RPA it was given.
+        BTLEAdv::SwIrkTable t {};
+        assert(t.add(0, id, irkLe));
+        t.commitFalAdd(0, id, rpa);
+        const uint8_t newer[6] = {0x99, 0x22, 0x33, 0x44, 0x55, 0x66};
+        t.clearFalEntryIf(0, id, newer);
+        assert(t.findByIdentity(0, id)->injectedInFal);
+        t.clearFalEntryIf(0, id, rpa);
+        assert(!t.findByIdentity(0, id)->injectedInFal);
+    }
+
     std::puts("PASS: btleadv_swirk");
     return 0;
 }

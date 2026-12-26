@@ -27,6 +27,7 @@
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <AWDLTxPass.hpp>
+#include <AWDLRealTime.hpp>
 #include <IOKit/IOFilterInterruptEventSource.h>
 
 #include "ItlIwm.hpp"
@@ -82,13 +83,18 @@ public:
     IOReturn receiveAWDLActionFrame(mbuf_t, size_t, uint32_t, int32_t);
     void observeAWDLDataFrame(const uint8_t*, size_t);
     void postAWDLUmiStatus();   // watchdog work loop: posts queued unicast MI statuses (event 0x45)
-    IOReturn buildAWDLSyncProbe(mbuf_t*, uint64_t);
+    IOReturn buildAWDLSyncProbe(mbuf_t*, uint64_t, uint8_t iwmChannel = 0, bool iwmRocMode = false,
+                                uint64_t iwmRocEpoch = 0,
+                                uint8_t iwmRocFirst = 0, uint8_t iwmRocSecond = 0,
+                                const uint8_t *iwmRocPlan = nullptr);
+    bool copyAWDLIwmAddress(uint8_t *);
     IOReturn buildAWDLTransmit(mbuf_t*, const uint8_t *holdPayloadFor = nullptr, bool holdEverySize = false,
                                const ItlAWDL::TxPassList *pass = nullptr, const ItlAWDL::TxPassList *holdList = nullptr);
     IOReturn buildAWDLTransmitFor(mbuf_t*, const uint8_t *destination, size_t maxLength);
     bool serviceAWDLTransmit();
     unsigned queuedAWDLTransmit();
     unsigned heldShortAWDLTransmit();
+    IO80211VirtualInterface *awdlRangingInterface() const { return fAWDLInterface; }
     virtual bool init(OSDictionary *properties) override;
     virtual void free() override;
     virtual IOService* probe(IOService* provider, SInt32* score) override;

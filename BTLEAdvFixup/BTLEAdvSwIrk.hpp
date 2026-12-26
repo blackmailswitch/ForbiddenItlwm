@@ -306,6 +306,13 @@ struct SwIrkTable {
             e->injectedInFal = false;
     }
 
+    // Clears the flag only while rpa is still the one recorded, so a refusal can't undo a newer add.
+    void clearFalEntryIf(uint8_t idType, const uint8_t idAddr[6], const uint8_t rpa[6]) {
+        if (SwIrkEntry *e = findByIdentity(idType, idAddr))
+            if (e->injectedInFal && memcmp(e->falRpa, rpa, 6) == 0)
+                e->injectedInFal = false;
+    }
+
     SwIrkEntry *findCachedRpa(const uint8_t rpa[6]) {
         if (!rpa || (rpa[5] & 0xc0) != 0x40)
             return nullptr;
@@ -406,6 +413,120 @@ struct SwIrkTable {
         if (!e)
             return false;
         return rewriteEnhancedConnCompleteWithIdentity(event, size, e->idType, e->idAddr);
+    }
+};
+
+// -btleadvswirk sends its own LE Add/Remove Device To Filter Accept List commands (0x2011/0x2012) next to
+// bluetoothd's. The controller answers every command in order, and bluetoothd must see only the answers to its own:
+// an extra Command Complete for 0x2011 is taken as the answer to bluetoothd's next 0x2011, and every answer after it
+// is one off. So every FAL add/remove that goes out, ours and bluetoothd's, is queued in send order, and a Command
+// Complete for one of them belongs to the oldest queued entry with that opcode. One of ours is rewritten into a
+// Command Complete for opcode 0x0000 (no command, only a command credit: Core Spec Vol 4 Part E 7.7.14), and its
+// status says whether the RPA really went into the list. Entries are queued before their command goes out, since the
+// controller can answer before the sending thread gets back. One whose answer never came is dropped after kExpiryNs.
+struct FalCommandQueue {
+    static constexpr uint8_t kCap = 24;
+    static constexpr uint64_t kExpiryNs = 1000000000ULL;
+    struct Item {
+        uint16_t op;
+        bool ours;
+        uint8_t idType;
+        uint8_t idAddr[6];
+        uint8_t rpa[6];
+        uint64_t sentNs;
+    };
+    Item items[kCap];
+    uint8_t head, count;
+    uint32_t swallowed, refused, expired, overflow;
+
+    void reset() {
+        const uint32_t s = swallowed, r = refused, e = expired, o = overflow;
+        memset(this, 0, sizeof(*this));
+        swallowed = s; refused = r; expired = e; overflow = o;
+    }
+    Item &at(uint8_t i) { return items[(head + i) % kCap]; }
+    void removeAt(uint8_t i) {
+        for (uint8_t k = i; k + 1 < count; ++k)
+            at(k) = at(uint8_t(k + 1));
+        --count;
+    }
+    void expire(uint64_t nowNs) {
+        while (count && nowNs - items[head].sentNs > kExpiryNs) {
+            head = uint8_t((head + 1) % kCap);
+            --count;
+            ++expired;
+        }
+    }
+    // Ours is refused when the queue is full (the command then isn't sent); bluetoothd's own pushes out the oldest.
+    bool push(uint16_t op, bool ours, uint64_t nowNs, uint8_t idType = 0, const uint8_t *idAddr = nullptr,
+              const uint8_t *rpa = nullptr) {
+        expire(nowNs);
+        if (count >= kCap) {
+            if (ours)
+                return false;
+            head = uint8_t((head + 1) % kCap);
+            --count;
+            ++overflow;
+        }
+        Item &it = items[(head + count) % kCap];
+        memset(&it, 0, sizeof(it));
+        it.op = op;
+        it.ours = ours;
+        it.idType = idType ? 1 : 0;
+        if (idAddr)
+            memcpy(it.idAddr, idAddr, 6);
+        if (rpa)
+            memcpy(it.rpa, rpa, 6);
+        it.sentNs = nowNs;
+        ++count;
+        return true;
+    }
+    // A command that didn't go out after all: its entry, the newest one of that kind, leaves the queue.
+    void dropNewest(uint16_t op, bool ours) {
+        for (int i = int(count) - 1; i >= 0; --i) {
+            if (at(uint8_t(i)).op == op && at(uint8_t(i)).ours == ours) {
+                removeAt(uint8_t(i));
+                return;
+            }
+        }
+    }
+    uint8_t oursPending() const {
+        uint8_t n = 0;
+        for (uint8_t i = 0; i < count; ++i)
+            if (items[(head + i) % kCap].ours)
+                ++n;
+        return n;
+    }
+    // 0: not a FAL Command Complete or nothing queued for it (passes unchanged); 1: bluetoothd's (passes unchanged);
+    // 2: ours, rewritten in place into the 0x0000 Command Complete, *length set to 5, *out filled, *status its status.
+    int take(uint8_t *event, size_t *length, uint64_t nowNs, Item *out, uint8_t *status) {
+        if (!event || !length || *length < 6 || event[0] != 0x0e || event[1] < 4)
+            return 0;
+        const uint16_t op = uint16_t(event[3] | event[4] << 8);
+        if (op != kOpFalAdd && op != kOpFalRemove)
+            return 0;
+        expire(nowNs);
+        for (uint8_t i = 0; i < count; ++i) {
+            if (at(i).op != op)
+                continue;
+            const Item it = at(i);
+            removeAt(i);
+            if (!it.ours)
+                return 1;
+            if (out)
+                *out = it;
+            if (status)
+                *status = event[5];
+            if (event[5])
+                ++refused;
+            ++swallowed;
+            event[1] = 3;
+            event[3] = 0;
+            event[4] = 0;
+            *length = 5;
+            return 2;
+        }
+        return 0;
     }
 };
 

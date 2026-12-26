@@ -27,9 +27,17 @@ bodies = "\n".join([
     static("static void awdlPeerHoldFree(unsigned slot)"),
     "static uint8_t awdlPeerIndex(const ItlAWDL::PeerSlot &slot) { return uint8_t(&slot - awdlPeers); }",
     source[source.index("struct AwdlSendingPeer {"):source.index("\n};\n", source.index("struct AwdlSendingPeer {")) + 4],
+    source[source.index("constexpr unsigned kAwdlFlowHoldMax = 128;"):source.index("// While a slot's management frames are being sent (RAII).")],
+    "constexpr uint32_t kAwdlCoexBaTxQueuedMax = 128;",
+    static("static bool awdlFlowsQueued("),
+    static("static bool awdlFlowsHeld("),
+    static("static uint16_t awdlTidDisable("),
     static("static bool awdlPeerAnyAdded()"),
     static("static void awdlCoexBaFail(ItlAWDL::PeerSlot &slot, int gen)"),
+    static("static void awdlNoteDropped(const ItlAWDL::PeerSlot &p)"),
     method("int ItlIwx::\nawdlCoexBaRemovePeer("),
+    method("int ItlIwx::\nawdlCoexBaRemoveAllPeers("),
+    method("void ItlIwx::\nawdlCoexTellDropped("),
     method("int ItlIwx::\nawdlCoexBaAddPeer("),
     method("bool ItlIwx::\nawdlCoexBaRxPeer("),
     static("static bool awdlCoexBaQueueCurrent(int generation, uint32_t listener, uint32_t peer, uint8_t slot)\n"),
@@ -37,8 +45,12 @@ bodies = "\n".join([
     static("static bool awdlBaPeerAway(const ItlAWDL::PeerSlot &p, uint64_t now)"),
     static("static uint32_t &awdlBaAsks(ItlAWDL::PeerSlot &p)"),
     method("bool ItlIwx::\nawdlBaAskPass("),
+    source[source.index("struct AwdlCoexPeer {"):source.index("\n};\n", source.index("struct AwdlCoexPeer {")) + 4],
+    "static AwdlCoexPeer awdlCoexPeers[16];",
+    static("static bool awdlPeerSentLately(const ItlAWDL::PeerSlot &slot, uint64_t nowUS)"),
     method("bool ItlIwx::\nawdlCoexBaTxPeer("),
     static("static inline bool awdlCoexLlwTrafficActive(uint64_t nowUS)"),
+    static("static bool awdlRealTimePeer(const uint8_t *peer)"),
     static("static bool awdlPeerGateClosed(ItlAWDL::PeerSlot &p, uint64_t now)"),
     method("void ItlIwx::\nawdlCoexPeerPauseStep("),
 ])
@@ -54,8 +66,12 @@ program = r'''
 #include <AWDLObservation.hpp>
 #include <AWDLBlockAck.hpp>
 #include <AWDLPeerSlot.hpp>
+#include <AWDLRealTime.hpp>
 #include <AWDLCacheStations.hpp>
+#include <AWDLDroppedSessions.hpp>
 #include <AWDLBaTxRules.hpp>
+#include <AWDLTidFlows.hpp>
+#define ITL_AWDL_NATIVE 1
 #define htole16(x) (x)
 #define htole32(x) (x)
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -96,6 +112,7 @@ static void mbuf_freem(mbuf_t) {}
 static ItlAWDL::BoundedFifo<mbuf_t, 128> awdlPeerHold[ItlAWDL::kMaxPeerSlots];
 static bool awdlCacheStationsOn;   // off here: these cases test the old rules
 static ItlAWDL::CacheStations awdlCacheStations;
+static ItlAWDL::DroppedSessions awdlDroppedSessions;
 static uint8_t awdlCoexSendingPeer;
 static uint8_t sentFor[64];   // the slot each sent management frame was credited to
 static uint32_t awdlPeerSlotAdds, awdlPeerSlotRemoves, awdlPeerSlotFailures;
@@ -106,8 +123,11 @@ static uint32_t awdlPeerTxQueues, awdlPeerGateHolds, awdlPeerGateForced, awdlPee
     awdlCoexResumeRetirements;
 static bool awdlCoexBaPeerPauseEnabled = true, awdlCoexMovePending, awdlCoexTxHalted, awdlCoexGate = true;
 static bool awdlCoexRtGate;
+static ItlAWDL::RealTimePeers awdlRealTimePeers;
+static bool awdlNoRealTime;
+static uint32_t awdlRealTimeGateOpen;
 static volatile uint64_t awdlCoexLlwUntilUS;
-static uint32_t awdlCoexRtGateBypass, awdlTlcSlot0Rate;
+static uint32_t awdlCoexRtGateBypass;
 // Step 2b (-itlschedsecondtx) is off here: no peer is ever on a visited second channel.
 static uint32_t awdlSchedSecondPeerHere;
 static bool awdlSchedSecondPeerThere(ieee80211com *, const ItlAWDL::PeerSchedule &, uint64_t) { return false; }
@@ -118,11 +138,14 @@ static unsigned awdlCoexChannel = 149;
 constexpr uint64_t kAwdlGateAwWindowUS = 4000, kAwdlGateAwakeUS = 100000;
 static int awdlCoexBaFailedGen = -1, awdlCoexBaTxResetting = -1;
 static bool awdlCoexAdded = true, awdlCoexBaFilterOff, awdlCoexBaTxEnabled = true, awdlUnassoc = false;
+static uint32_t awdlCoexBaRxSessionTid[8];
 static uint32_t awdlCoexToken = 5, awdlCoexBaStatus, awdlCoexBaSessions, awdlCoexBaAnswers, awdlCoexBaAnswerErrors,
     awdlCoexBaOtherPeer, awdlCoexBaRxIdleTeardowns, awdlCoexBaDelbasSent, awdlCoexDelbaForced, awdlCoexDelbaConfirmed,
     awdlCoexDelbaRxTidRemoved, awdlCoexRateWindowOK, awdlCoexRateWindowFailed, awdlCoexBaRxDeclined, awdlCoexBaRxCancelled,
     awdlPeerTxRetries;
 constexpr uint64_t kAwdlPeerTxRetryUS = 30000000ULL;
+static bool awdlPlainShort;   // -itlawdlplainshort
+static uint32_t awdlAsksOnFirstSend;
 static unsigned awdlCoexRateStep;
 static uint16_t awdlCoexBaSequence, awdlCoexLastMgmtEnqueueId;
 static bool awdlAmsduRx;
@@ -207,9 +230,12 @@ public:
         if (sent.size() < sizeof(sentFor))
             sentFor[sent.size()] = awdlCoexSendingPeer;
         sent.push_back(std::vector<uint8_t>(frame, frame + length));
+        ++awdlCoexLastMgmtEnqueueId;
         return true;
     }
     int awdlCoexBaRemovePeer(iwx_softc *, ItlAWDL::PeerSlot &);
+    int awdlCoexBaRemoveAllPeers(iwx_softc *);
+    void awdlCoexTellDropped(iwx_softc *, uint64_t);
     int awdlCoexBaAddPeer(iwx_softc *, ItlAWDL::PeerSlot &, const uint8_t *);
     bool awdlCoexBaRxPeer(iwx_softc *, ItlAWDL::PeerSlot &, int, uint32_t, uint64_t);
     bool awdlCoexBaTxPeer(iwx_softc *, ItlAWDL::PeerSlot &, int, uint32_t, uint64_t);
@@ -268,6 +294,7 @@ static void reset() {
     known = true;
     awdlCacheStationsOn = false;
     awdlCacheStations = ItlAWDL::CacheStations{};
+    awdlDroppedSessions = ItlAWDL::DroppedSessions{};
 }
 int main() {
     unsigned cases = 0;
@@ -393,6 +420,46 @@ int main() {
     (void)driver.awdlCoexBaTxPeer(&hardware, awdlPeers[1], hardware.sc_generation, awdlCoexToken, clockUS);
     assert(!awdlPeers[1].txBulk.bulk && awdlPeers[1].txState == kCoexBaTxAsking && awdlPeers[1].txQueue == 5);
     ++cases;
+    // First contact (#113, #160): the peer opened nothing with us that was acknowledged and gets no bulk data, only a
+    // SYN. That alone starts the agreement, wherever the send was noted: on the slot, or in the heard table when it
+    // left before the station existed. Not for an old send, another listener's, another peer's, or with the flag.
+    {
+        enum Where { None, OnSlot, HeardTable, HeardOld, HeardOtherListener, HeardOtherPeer, OnSlotWithFlag };
+        for (int where = None; where <= OnSlotWithFlag; ++where) {
+            reset();
+            nextQueue = 5;
+            memset(awdlCoexPeers, 0, sizeof(awdlCoexPeers));
+            assert(deliver(request(10, 0, 1)) && deliver(request(11, 0, 2)));
+            settle();
+            ItlAWDL::PeerSlot &p = awdlPeers[1];
+            assert(p.added && !p.accepted && !p.txBulk.bulk && !p.dataTxUS);
+            awdlPlainShort = where == OnSlotWithFlag;
+            if (where == OnSlot || where == OnSlotWithFlag)
+                p.dataTxUS = clockUS - 1000;
+            if (where >= HeardTable && where <= HeardOtherPeer) {
+                AwdlCoexPeer &h = awdlCoexPeers[3];
+                memcpy(h.addr, request(where == HeardOtherPeer ? 12 : 11, 0, 0).peer, 6);
+                h.heardUS = clockUS;
+                h.token = awdlCoexToken - (where == HeardOtherListener);
+                h.dataTxUS = clockUS - (where == HeardOld ? ItlAWDL::kBaSentLatelyUS + 1 : 900000);
+            }
+            const uint32_t before = awdlAsksOnFirstSend;
+            sent.clear();
+            (void)driver.awdlCoexBaTxPeer(&hardware, p, hardware.sc_generation, awdlCoexToken, clockUS);
+            const bool starts = where == OnSlot || where == HeardTable;
+            assert(p.txState == (starts ? kCoexBaTxAsking : kCoexBaTxOff) && p.txQueue == (starts ? 5 : -1));
+            assert(awdlAsksOnFirstSend - before == (starts ? 1U : 0U));
+            if (starts) {   // and the next pass asks it, with the queue's own next number
+                clockUS += 300000ULL;
+                p.lastUS = clockUS;
+                (void)driver.awdlCoexBaTxPeer(&hardware, p, hardware.sc_generation, awdlCoexToken, clockUS);
+                assert(p.txAsks == 1 && sent.size() == 1 && ItlAWDL::sameAddress(sent[0].data() + 4, p.addr));
+            }
+            awdlPlainShort = false;
+            ++cases;
+        }
+        memset(awdlCoexPeers, 0, sizeof(awdlCoexPeers));
+    }
     // A queue that can't be had marks only that slot's sending as failed.
     reset();
     queueFail = 1;
@@ -501,6 +568,41 @@ int main() {
         assert(!awdlPeerGateClosed(d, clockUS) && awdlCoexRtGateBypass == 1);
         awdlCoexRtGate = false;
         awdlCoexLlwUntilUS = 0;
+        {
+            // A peer with a real-time session (Sidecar, Universal Control) isn't taken for dozing, but away is away.
+            ItlAWDL::TrafficRegistration session = {};
+            memcpy(session.peer, d.addr, 6);
+            session.service = 1;
+            session.active = true;
+            assert(awdlRealTimePeers.apply(session) && awdlPeerGateClosed(d, clockUS) && !awdlRealTimeGateOpen);
+            session.active = false;
+            assert(awdlRealTimePeers.apply(session));
+            const auto keep = d.schedule;
+            const uint64_t keepRx = d.scheduleRxUS;
+            unsigned present = 0;
+            for (auto &channel : d.schedule.channels)
+                if (channel == d.schedule.ourChannel && ++present > 2)
+                    channel = uint8_t(d.schedule.ourChannel + 4);
+            d.scheduleRxUS = 0;
+            using Gate = ItlAWDL::PeerSchedule::SendGate;
+            uint64_t doze = 0;
+            for (uint64_t t = clockUS; t < clockUS + 2000000 && !doze; t += 1000)
+                if (d.schedule.sendGate(t, true, kAwdlGateAwWindowUS) == Gate::Doze) doze = t;
+            assert(doze);
+            d.gateSinceUS = 0;
+            assert(awdlPeerGateClosed(d, doze));
+            session.active = true;
+            assert(awdlRealTimePeers.apply(session));
+            assert(!awdlPeerGateClosed(d, doze) && awdlRealTimeGateOpen == 1);
+            awdlNoRealTime = true;                                          // -itlawdlnortprio
+            assert(awdlPeerGateClosed(d, doze));
+            awdlNoRealTime = false;
+            awdlRealTimePeers.clear();
+            assert(awdlPeerGateClosed(d, doze));
+            d.schedule = keep;
+            d.scheduleRxUS = keepRx;
+            d.gateSinceUS = 0;
+        }
         d.scheduleToken = awdlCoexToken + 1;                                // a schedule from another listener
         assert(!awdlPeerGateClosed(d, clockUS));
         hardware.txq[6].queued = 0;
@@ -668,6 +770,49 @@ int main() {
         ItlAWDL::CacheStations early;                                     // a want stamped at uptime 0 isn't
         early.cached(nullptr, 0, quiet, 0);                                // expired by a pass at uptime 0
         assert(early.next(nullptr, 0, 0) && early.wanting() == 1);
+    }
+    ++cases;
+    // The listener moves (channel, width or PHY context) during a transfer to this Mac (2026-12-22, S25 Ultra): the
+    // sender gets a DELBA for each session it had, asks again, and the new session isn't ended by a late one.
+    {
+        reset();
+        awdlCacheStationsOn = true;
+        const auto phone = request(20, 0, 1);
+        assert(deliver(phone) && deliver(request(20, 7, 2)));
+        settle();
+        assert(awdlPeers[0].added && awdlPeers[0].rxTids == 0x81);
+        awdlCacheStations.cached(awdlPeers, awdlPeerSlotsUsable, phone.peer, clockUS);
+        sent.clear();
+        assert(!driver.awdlCoexBaRemoveAllPeers(&hardware));
+        assert(!awdlPeers[0].added && sent.empty() && awdlCacheStations.wanting() == 1);
+        driver.awdlCoexTellDropped(&hardware, clockUS);
+        assert(sent.size() == 1);
+        uint8_t tid = 99;
+        bool byUs = true;
+        assert(ItlAWDL::parseDelba(sent[0].data(), sent[0].size(), phone.peer, &byUs, &tid) && !byUs && tid == 0);
+        driver.awdlCoexTellDropped(&hardware, clockUS);                    // one at a time
+        assert(sent.size() == 1);
+        awdlDroppedSessions.result(awdlCoexLastMgmtEnqueueId, true);
+        assert(deliver(request(20, 7, 3)));                                // the peer renews TID 7 by itself
+        driver.awdlCoexTellDropped(&hardware, clockUS);
+        assert(sent.size() == 1 && awdlDroppedSessions.told == 1 && awdlDroppedSessions.renewed == 1);
+        assert(deliver(request(20, 0, 4)));
+        settle();
+        assert(awdlPeers[0].added && awdlPeers[0].rxTids == 0x81 && awdlPeers[0].macCached);
+        clockUS += 1000000ULL;
+        const size_t answers = sent.size();
+        driver.awdlCoexTellDropped(&hardware, clockUS);
+        assert(sent.size() == answers);
+        // A session the peer ended itself, and a listener that may not send yet: no DELBA.
+        awdlPeers[0].rxTidTeardown = 0x80;
+        awdlCoexTxPauseUntilUS = clockUS + 50000;
+        assert(!driver.awdlCoexBaRemoveAllPeers(&hardware) && awdlDroppedSessions.noted == 3);
+        driver.awdlCoexTellDropped(&hardware, clockUS);
+        assert(sent.size() == answers);
+        clockUS += 50000;
+        driver.awdlCoexTellDropped(&hardware, clockUS);
+        assert(sent.size() == answers + 1);
+        awdlCoexTxPauseUntilUS = 0;
     }
     ++cases;
     printf("PASS %u multi-peer receive and send Block Ack scenarios on the real task steps (host mocks only)\n", cases);

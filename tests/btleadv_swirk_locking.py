@@ -48,7 +48,7 @@ for line in rc.splitlines():
         assert lock_depth >= 0
 
 # 2. Fast-path: default -btleadv (!patchIrkList && !delayed->lengthWrapped) skips lengthLock.
-assert "if (patchIrkList || delayed->lengthWrapped)" in rc
+assert "if (!falSwallowed && (patchIrkList || delayed->lengthWrapped))" in rc
 assert "bool look = delayed->lengthWrapped || ((patchScanning || patchSwIrk) && status == kIOReturnSuccess);" in rc
 
 # 3. swConnRewrote checks writeBytes return value before bumping BTLEAdvSwIrkConnRewrites.
@@ -64,6 +64,20 @@ assert sit.index("snapshotFalRpas(") < sit.index("swIrkTable.clear();")
 pdr = extract("static IOReturn patched_device_request(")
 assert "swIrkTable.prepareFalAdd(" in pdr
 assert "swIrkTable.commitFalAdd(" in pdr
-assert "else if (needRemoveOld && removedOld)" in pdr
+# commitFalAdd before the add goes out (its Command Complete can arrive first), refused adds undone by RPA.
+assert pdr.index("swIrkTable.commitFalAdd(") < pdr.index("BTLEAdv::kOpFalAdd, hci[3], hci + 4, rpa)")
+assert "swIrkTable.clearFalEntryIf(hci[3], hci + 4, rpa)" in pdr
 
-print("btleadv_swirk_locking: unlocked AES-128, fast-path lock skip, FAL state machine, table-full passed")
+# 6. Every own FAL command is queued before it goes out; bluetoothd's own FAL commands are queued too.
+own = extract("static bool sendOwnFal(")
+assert own.index("waitOwnFalAnswered()") < own.index("falQueue.push(") < own.index("sendExtra(")
+assert "falQueue.dropNewest(op, true)" in own
+assert "sendExtra(that, provider, request, falCmd" not in src, "raw FAL extras bypass FalCommandQueue"
+assert "sendExtra(that, provider, request, rmCmd" not in src
+assert pdr.index("falQueue.push(forwardOp, false") < pdr.index("const IOReturn result = FunctionCast(patched_device_request")
+assert "falQueue.take(event, &rewritten" in rc
+assert "swIrkTable.clearFalEntryIf(own.idType, own.idAddr, own.rpa)" in rc
+# 7. IRK clear removes are paced and the marker waits for them.
+assert sit.index("sendOwnFal(") < sit.index("waitOwnFalAnswered();") < sit.index("kIrkMarker")
+
+print("btleadv_swirk_locking: unlocked AES-128, fast-path lock skip, FAL state machine, table-full, FAL answer ownership and pacing passed")

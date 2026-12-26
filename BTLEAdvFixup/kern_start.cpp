@@ -22,6 +22,7 @@
 #include "BTLEAdvKcSymbol.hpp"
 #include "BTLEAdvIrk.hpp"
 #include "BTLEAdvSwIrk.hpp"
+#include "BTLEAdvInquiry.hpp"
 
 // Patches bluetoothd's pages as they're validated, the same way BlueToolFixup does.
 // Lilu's onProcLoad route was tried first and didn't apply to this process.
@@ -43,6 +44,8 @@ static bool patchIrkList {};
 static bool patchSwIrk {};
 static BTLEAdv::SwIrkTable swIrkTable {};
 static uint32_t swIrkResolved {}, swIrkFalAdds {}, swIrkConnRewrites {}, swIrkFull {};
+static BTLEAdv::FalCommandQueue falQueue {};           // FAL adds/removes in flight, ours and bluetoothd's (under lengthLock)
+static uint32_t falPaceTimeouts {}, falSwallowedSeen {}, falRefusedSeen {}, falExpiredSeen {};
 static uint32_t irkPages {};
 static uint32_t irkAdds {}, irkRemoves {}, irkClears {}, irkUnknown {}, irkSkippedZero {}, irkSendFailures {};
 static uint32_t irkPrivacySent {}, irkResolutionSent {};
@@ -156,6 +159,9 @@ static uint64_t nowNanoseconds() {
 static uint32_t asyncSeen {};
 // Interrupt IN pipes of the Intel controller seen being created.
 static uint32_t eventPipes {};
+// A Bluetooth search that is still running when bluetoothd connects (BTLEAdvInquiry.hpp). Under lengthLock.
+static BTLEAdv::InquiryState inquiryState {};
+static uint32_t inquiryHolds {}, inquiryCancels {}, inquiryTimeouts {};
 
 static IOReturn patched_device_request(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data,
                                        IOMemoryDescriptor *descriptor, unsigned int &length,
@@ -311,6 +317,81 @@ static IOReturn sendExtra(void *that, IOService *provider, const StandardUSB::De
     return result;
 }
 
+// -btleadvswirk: none of the driver's own FAL commands goes out while another of them is unanswered (at most
+// kFalPaceMS), so they never pile up back to back: the controller silently drops a 4th command in a row (see
+// sendIrkTranslation). An IRK clear can mean 16 removes.
+static constexpr uint32_t kFalPaceMS = 30;
+static void waitOwnFalAnswered() {
+    if (!lengthLock)
+        return;
+    for (uint32_t ms = 0; ms < kFalPaceMS; ++ms) {
+        IOSimpleLockLock(lengthLock);
+        falQueue.expire(nowNanoseconds());
+        const uint8_t pending = falQueue.oursPending();
+        IOSimpleLockUnlock(lengthLock);
+        if (!pending)
+            return;
+        IOSleep(1);
+    }
+    noteHook("BTLEAdvSwIrkFalPaceTimeouts", bumpCounter(falPaceTimeouts));
+}
+
+// One of the driver's own LE Add/Remove Device To Filter Accept List commands for a random address. It is queued
+// before it goes out, so its Command Complete is known to be ours and kept from bluetoothd (FalCommandQueue).
+// True when it went out; whether the controller took it arrives with that Command Complete.
+static bool sendOwnFal(void *that, IOService *provider, const StandardUSB::DeviceRequest &request, uint32_t timeout,
+                       uint16_t op, uint8_t idType, const uint8_t *idAddr, const uint8_t rpa[6]) {
+    if (!lengthLock)
+        return false;
+    waitOwnFalAnswered();
+    IOSimpleLockLock(lengthLock);
+    const bool queued = falQueue.push(op, true, nowNanoseconds(), idType, idAddr, rpa);
+    IOSimpleLockUnlock(lengthLock);
+    if (!queued)
+        return false;
+    uint8_t cmd[10] = {uint8_t(op & 0xff), uint8_t(op >> 8), 7, 0x01};
+    lilu_os_memcpy(cmd + 4, rpa, 6);
+    if (sendExtra(that, provider, request, cmd, sizeof(cmd), timeout) == kIOReturnSuccess)
+        return true;
+    IOSimpleLockLock(lengthLock);
+    falQueue.dropNewest(op, true);
+    IOSimpleLockUnlock(lengthLock);
+    return false;
+}
+
+// Before bluetoothd's Create Connection goes out: if a search still runs, it is ended first (BTLEAdvInquiry.hpp).
+// BTLEAdvInquiryHolds counts the connects that waited, BTLEAdvInquiryCancels those that needed an added Inquiry
+// Cancel, and BTLEAdvInquiryTimeouts those that went out without the answer having been seen.
+static void endInquiryBeforeConnect(void *that, IOService *provider, const StandardUSB::DeviceRequest &request,
+                                    uint32_t timeout) {
+    IOSimpleLockLock(lengthLock);
+    const BTLEAdv::ConnectStep step = BTLEAdv::onConnect(inquiryState, nowNanoseconds());
+    IOSimpleLockUnlock(lengthLock);
+    if (step == BTLEAdv::ConnectStep::Send)
+        return;
+    if (step == BTLEAdv::ConnectStep::CancelFirst &&
+        sendExtra(that, provider, request, BTLEAdv::kInquiryCancel, sizeof(BTLEAdv::kInquiryCancel), timeout) !=
+            kIOReturnSuccess) {
+        IOSimpleLockLock(lengthLock);
+        BTLEAdv::onOwnCancelFailed(inquiryState);
+        IOSimpleLockUnlock(lengthLock);
+        noteHook("BTLEAdvExtraFailures", ++extraFailures);
+        return;
+    }
+    bool answered = false;
+    for (uint32_t ms = 0; ms < BTLEAdv::kInquiryWaitMS && !answered; ++ms) {
+        IOSleep(1);
+        IOSimpleLockLock(lengthLock);
+        answered = BTLEAdv::cancelsAnswered(inquiryState);
+        IOSimpleLockUnlock(lengthLock);
+    }
+    noteHook("BTLEAdvInquiryHolds", bumpCounter(inquiryHolds));
+    if (step == BTLEAdv::ConnectStep::CancelFirst)
+        noteHook("BTLEAdvInquiryCancels", bumpCounter(inquiryCancels));
+    if (!answered)
+        noteHook("BTLEAdvInquiryTimeouts", bumpCounter(inquiryTimeouts));
+}
+
 // Per set: requested interval range (ms), primary channel map (bits 37/38/39), TX power (dBm, 127 = no preference),
 // primary PHY, enabled now, enable/disable counts. Then the last 16 commands: uptime ms, P (parameters: max interval
 // ms, channels, TX power) or E/D (enable/disable, handle 255 = all sets, duration in 10 ms units).
@@ -401,11 +482,10 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
             tableCount = swIrkTable.count();
             IOSimpleLockUnlock(lengthLock);
         }
-        for (size_t i = 0; i < removeFalCount; ++i) {
-            uint8_t falCmd[10] = {0x12, 0x20, 7, 0x01};
-            lilu_os_memcpy(falCmd + 4, removeFalRpas[i], 6);
-            (void)sendExtra(that, provider, request, falCmd, sizeof(falCmd), timeout);
-        }
+        for (size_t i = 0; i < removeFalCount; ++i)
+            (void)sendOwnFal(that, provider, request, timeout, BTLEAdv::kOpFalRemove, 0, nullptr, removeFalRpas[i]);
+        if (removeFalCount)
+            waitOwnFalAnswered();   // the marker doesn't follow a run of removes back to back
         auto *markerBuf = IOBufferMemoryDescriptor::withBytes(BTLEAdv::kIrkMarker, sizeof(BTLEAdv::kIrkMarker), kIODirectionOut);
         const bool prepared = markerBuf && markerBuf->prepare(kIODirectionOut) == kIOReturnSuccess;
         IrkMarkerCompletion *ctx = (prepared && completion) ?
@@ -674,8 +754,10 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
                 IOSimpleLockLock(lengthLock);
                 BTLEAdv::clearIrkMarkers(irkQueue);
                 irkMarkerSinceNs = 0;
-                if (patchSwIrk)
+                if (patchSwIrk) {
                     swIrkTable.clear();
+                    falQueue.reset();
+                }
                 IOSimpleLockUnlock(lengthLock);
             }
         }
@@ -692,23 +774,21 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
                 const bool doInject = swIrkTable.prepareFalAdd(hci[3], hci + 4, rpa, &needRemoveOld, oldRpa);
                 IOSimpleLockUnlock(lengthLock);
                 if (doInject) {
-                    bool removedOld = false;
-                    if (needRemoveOld) {
-                        uint8_t rmCmd[10] = {0x12, 0x20, 7, 0x01};
-                        lilu_os_memcpy(rmCmd + 4, oldRpa, 6);
-                        removedOld = sendExtra(that, provider, request, rmCmd, sizeof(rmCmd), timeout) == kIOReturnSuccess;
-                    }
-                    uint8_t falCmd[10] = {0x11, 0x20, 7, 0x01};
-                    lilu_os_memcpy(falCmd + 4, rpa, 6);
-                    if (sendExtra(that, provider, request, falCmd, sizeof(falCmd), timeout) == kIOReturnSuccess) {
+                    // An old RPA that couldn't be taken out stays recorded, and the new one isn't added beside it.
+                    const bool oldGone = !needRemoveOld ||
+                        sendOwnFal(that, provider, request, timeout, BTLEAdv::kOpFalRemove, hci[3], hci + 4, oldRpa);
+                    if (oldGone) {
+                        // Recorded before it goes out: its Command Complete (a refusal clears it) can come first.
                         IOSimpleLockLock(lengthLock);
                         swIrkTable.commitFalAdd(hci[3], hci + 4, rpa);
                         IOSimpleLockUnlock(lengthLock);
-                        noteHook("BTLEAdvSwIrkFalAdds", bumpCounter(swIrkFalAdds));
-                    } else if (needRemoveOld && removedOld) {
-                        IOSimpleLockLock(lengthLock);
-                        swIrkTable.clearFalEntry(hci[3], hci + 4);
-                        IOSimpleLockUnlock(lengthLock);
+                        if (sendOwnFal(that, provider, request, timeout, BTLEAdv::kOpFalAdd, hci[3], hci + 4, rpa)) {
+                            noteHook("BTLEAdvSwIrkFalAdds", bumpCounter(swIrkFalAdds));
+                        } else {
+                            IOSimpleLockLock(lengthLock);
+                            swIrkTable.clearFalEntryIf(hci[3], hci + 4, rpa);
+                            IOSimpleLockUnlock(lengthLock);
+                        }
                     }
                 }
             } else if (op == BTLEAdv::kOpFalRemove && hciLength >= 10 && (hci[3] == 0x00 || hci[3] == 0x01)) {
@@ -723,11 +803,8 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
                     }
                 }
                 IOSimpleLockUnlock(lengthLock);
-                if (doRemove) {
-                    uint8_t falCmd[10] = {0x12, 0x20, 7, 0x01};
-                    lilu_os_memcpy(falCmd + 4, rpa, 6);
-                    (void)sendExtra(that, provider, request, falCmd, sizeof(falCmd), timeout);
-                }
+                if (doRemove)
+                    (void)sendOwnFal(that, provider, request, timeout, BTLEAdv::kOpFalRemove, hci[3], hci + 4, rpa);
             }
         }
         if (op == BTLEAdv::kOpVendorLeMeta)
@@ -753,10 +830,13 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
                 lengthState = BTLEAdv::DataLengthState{};
                 lengthState.expired = expired;
                 lengthState.aborts = aborts;
+                inquiryState = BTLEAdv::InquiryState{};
                 BTLEAdv::clearIrkMarkers(irkQueue);
                 irkMarkerSinceNs = 0;
-                if (patchSwIrk)
+                if (patchSwIrk) {
                     swIrkTable.clear();
+                    falQueue.reset();
+                }
                 IOSimpleLockUnlock(lengthLock);
             }
         }
@@ -814,7 +894,38 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
         sawCommand = true;
         noteHook("BTLEAdvFirstRequest", request.bRequest);
     }
+    // -btleadvswirk: bluetoothd's own FAL adds and removes take their place in the answer order (FalCommandQueue).
+    const uint16_t forwardOp = hciLength >= 3 ? BTLEAdv::hciOpcode(hci, hciLength) : 0;
+    const bool falTheirs = patchSwIrk && lengthLock &&
+        (forwardOp == BTLEAdv::kOpFalAdd || forwardOp == BTLEAdv::kOpFalRemove);
+    if (falTheirs) {
+        IOSimpleLockLock(lengthLock);
+        (void)falQueue.push(forwardOp, false, nowNanoseconds());
+        IOSimpleLockUnlock(lengthLock);
+    }
+    const bool inquiryCommand = lengthLock && (forwardOp == BTLEAdv::kOpInquiry || forwardOp == BTLEAdv::kOpInquiryCancel);
+    if (inquiryCommand) {
+        IOSimpleLockLock(lengthLock);
+        BTLEAdv::onInquiryCommand(inquiryState, forwardOp, nowNanoseconds());
+        IOSimpleLockUnlock(lengthLock);
+    } else if (lengthLock && forwardOp == BTLEAdv::kOpReset) {
+        IOSimpleLockLock(lengthLock);
+        inquiryState = BTLEAdv::InquiryState{};
+        IOSimpleLockUnlock(lengthLock);
+    } else if (lengthLock && forwardOp == BTLEAdv::kOpCreateConnection) {
+        endInquiryBeforeConnect(that, provider, request, timeout);
+    }
     const IOReturn result = FunctionCast(patched_device_request, orig_device_request)(that, provider, request, data, descriptor, length, completion, timeout);
+    if (falTheirs && result != kIOReturnSuccess) {
+        IOSimpleLockLock(lengthLock);
+        falQueue.dropNewest(forwardOp, false);
+        IOSimpleLockUnlock(lengthLock);
+    }
+    if (inquiryCommand && result != kIOReturnSuccess) {
+        IOSimpleLockLock(lengthLock);
+        BTLEAdv::onInquiryCommandFailed(inquiryState, forwardOp);
+        IOSimpleLockUnlock(lengthLock);
+    }
     if (advLogOn && hciLength >= 3) {
         const uint16_t op = uint16_t(hci[0] | hci[1] << 8);
         if (op == BTLEAdv::kOpLeSetExtAdvParams || op == BTLEAdv::kOpLeSetExtAdvEnable)
@@ -935,6 +1046,11 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
         look = BTLEAdv::irkWantsEvents(irkQueue);
         IOSimpleLockUnlock(lengthLock);
     }
+    if (!look && status == kIOReturnSuccess && lengthLock) {
+        IOSimpleLockLock(lengthLock);
+        look = BTLEAdv::inquiryActive(inquiryState);
+        IOSimpleLockUnlock(lengthLock);
+    }
     if (!look) {
         IOSimpleLockLock(lengthLock);
         delayed->inUse = false;
@@ -952,6 +1068,18 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
         buffer->getLength() >= BTLEAdv::kDataLengthEventLength &&
         buffer->prepare(kIODirectionInOut) == kIOReturnSuccess;
     bool abort = !held;
+    if (held && bytesTransferred >= 3) {
+        // The end of a search and the answers to its cancels (BTLEAdvInquiry.hpp). Inquiry Complete has 3 bytes.
+        uint8_t event[6] = {};
+        size_t size = min(size_t(bytesTransferred), sizeof(event));
+        if (buffer->readBytes(0, event, size) == size && BTLEAdv::inquiryEventKind(event[0])) {
+            IOSimpleLockLock(lengthLock);
+            const bool changed = BTLEAdv::onInquiryEvent(inquiryState, event, &size, nowNanoseconds());
+            IOSimpleLockUnlock(lengthLock);
+            if (changed && buffer->writeBytes(0, event, size) == size && size == 3)
+                bytesTransferred = 3;
+        }
+    }
     if (held) {
         // Events shorter than 6 bytes can't be the one rewritten; they pass through untouched.
         if (bytesTransferred >= 6) {
@@ -1029,7 +1157,30 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                         swConnRewrote = BTLEAdv::SwIrkTable::rewriteEnhancedConnCompleteWithIdentity(event, size, idType, idAddr);
                 }
             }
-            if (patchIrkList || delayed->lengthWrapped) {
+            // -btleadvswirk: the Command Complete of one of the driver's own FAL commands never reaches bluetoothd,
+            // and a refused add leaves the RPA unrecorded (FalCommandQueue).
+            bool falSwallowed = false;
+            uint32_t falSwallowedNow = 0, falRefusedNow = 0, falExpiredNow = 0;
+            if (patchSwIrk && event[0] == BTLEAdv::kEvtCommandComplete) {
+                BTLEAdv::FalCommandQueue::Item own {};
+                uint8_t falStatus = 0;
+                IOSimpleLockLock(lengthLock);
+                if (falQueue.take(event, &rewritten, nowNanoseconds(), &own, &falStatus) == 2) {
+                    falSwallowed = true;
+                    if (falStatus && own.op == BTLEAdv::kOpFalAdd)
+                        swIrkTable.clearFalEntryIf(own.idType, own.idAddr, own.rpa);
+                }
+                falSwallowedNow = falQueue.swallowed;
+                falRefusedNow = falQueue.refused;
+                falExpiredNow = falQueue.expired;
+                IOSimpleLockUnlock(lengthLock);
+            }
+            if (falSwallowed) {
+                noteChanged("BTLEAdvSwIrkFalSwallowed", falSwallowedNow, falSwallowedSeen);
+                noteChanged("BTLEAdvSwIrkFalRefused", falRefusedNow, falRefusedSeen);
+                noteChanged("BTLEAdvSwIrkFalExpired", falExpiredNow, falExpiredSeen);
+            }
+            if (!falSwallowed && (patchIrkList || delayed->lengthWrapped)) {
                 IOSimpleLockLock(lengthLock);
                 if (patchIrkList) {
                     // Capture controller statuses before rewriteIrkQueueHead overwrites the opcode in place.
@@ -1082,7 +1233,7 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
             if (irkRewrote || rewritten != size) {
                 if (buffer->writeBytes(0, event, rewritten) == rewritten) {
                     bytesTransferred = uint32_t(rewritten);
-                    if (!irkRewrote)
+                    if (!irkRewrote && !falSwallowed)
                         noteHook("BTLEAdvLengthRewrites", bumpCounter(lengthRewrites));
                 } else {
                     noteHook("BTLEAdvLengthFailures", bumpCounter(lengthFailures));
@@ -1178,6 +1329,9 @@ static IOReturn patched_pipe_io(void *that, IOMemoryDescriptor *dataBuffer, uint
         }
         // Extended scanning: every read that can hold an extended advertising report (channel stamp).
         if (patchScanning && bufferLength >= BTLEAdv::kExtAdvMinEventLength)
+            wrap = true;
+        // Searches: a read submitted before one starts or ends can carry its events, so every read (BTLEAdvInquiry.hpp).
+        if (bufferLength >= BTLEAdv::kDataLengthEventLength)
             wrap = true;
         if (wrap) {
             for (auto &slot : completionPool) {
