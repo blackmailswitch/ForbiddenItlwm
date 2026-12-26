@@ -16659,6 +16659,9 @@ iwx_update_beacon_abort(struct iwx_softc *sc, struct iwx_node *in, int enable)
 // ---- itlwm_diag (diagnostic build): bit 2 leave power save when the data path stalls, bit 4 never use power save.
 // Journals (ItlwmFw, ItlwmFwEv, ItlwmFwNtf, ItlwmFwTxSt, ItlwmFwSt) are always on and change no behaviour.
 static int itlFwCam;                      // 1: the power commands are sent without the power-save flags
+static uint32_t itlFwQuietAll;            // seconds with neither a data frame nor a beacon
+static bool itlFwPoked;                   // the poke already ran in this quiet episode
+static volatile int itlFwProbe;           // what iwx_fwdiag_task does: 1 leave power save, 2 poke the RX ring and the interrupt mask
 static struct iwx_softc *itlFwSc;         // the station's softc, for the once-a-second stall check
 static void itlDiagLoad()
 {
@@ -16692,6 +16695,36 @@ void itlFwStateText(char *buf, size_t size)
                       (int)ring->ring_count);
     }
 }
+// Interrupt state (ItlwmFwIrq): is the device still interrupting, are frames waiting in the RX ring that the host has
+// not looked at (hw != cur), is the interrupt mask still open.
+void itlFwIrqText(char *buf, size_t size)
+{
+    struct iwx_softc *sc = itlFwSc;
+    buf[0] = '\0';
+    if (!sc)
+        return;
+    uint32_t hw = 0;
+    if (sc->rxq.stat) {
+        if (sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210)
+            hw = le16toh(*(uint16_t *)(sc->rxq.stat)) & 0xfff;
+        else
+            hw = le16toh(((struct iwx_rb_status *)sc->rxq.stat)->closed_rb_num) & 0xfff;
+        hw &= (IWX_RX_MQ_RING_COUNT - 1);
+    }
+    if (sc->sc_msix)
+        snprintf(buf, size, "msix n=%u last=%u idle=%u bad=%u hw=%u cur=%u pokes=%u/%u fhMask=%08x hwMask=%08x "
+                 "fhCause=%08x hwCause=%08x auto=%08x",
+                 itlFw.intrN, itlFw.intrLast, itlFw.intrIdle, itlFw.intrBadRead, hw, (unsigned)sc->rxq.cur,
+                 itlFw.pokes, itlFw.pokesWithWork, (unsigned)IWX_READ(sc, IWX_CSR_MSIX_FH_INT_MASK_AD),
+                 (unsigned)IWX_READ(sc, IWX_CSR_MSIX_HW_INT_MASK_AD), (unsigned)IWX_READ(sc, IWX_CSR_MSIX_FH_INT_CAUSES_AD),
+                 (unsigned)IWX_READ(sc, IWX_CSR_MSIX_HW_INT_CAUSES_AD), (unsigned)IWX_READ(sc, IWX_CSR_MSIX_AUTOMASK_ST_AD));
+    else
+        snprintf(buf, size, "msi ict=%d n=%u last=%u idle=%u bad=%u hw=%u cur=%u pokes=%u/%u INT=%08x MASK=%08x(want %08x) FH=%08x",
+                 !!(sc->sc_flags & IWX_FLAG_USE_ICT), itlFw.intrN, itlFw.intrLast, itlFw.intrIdle, itlFw.intrBadRead, hw,
+                 (unsigned)sc->rxq.cur, itlFw.pokes, itlFw.pokesWithWork, (unsigned)IWX_READ(sc, IWX_CSR_INT),
+                 (unsigned)IWX_READ(sc, IWX_CSR_INT_MASK), (unsigned)sc->sc_intmask,
+                 (unsigned)IWX_READ(sc, IWX_CSR_FH_INT_STATUS));
+}
 // Once a second from the driver's watchdog: decide whether the data path has stalled (we send, beacons arrive, no data
 // frame comes back for 6 s). The first time, with itlwm_diag bit 2, leave power save, and the journal says whether
 // data came back (R).
@@ -16709,9 +16742,13 @@ void itlFwWatchTick()
     if (ic->ic_state != IEEE80211_S_RUN || ic->ic_opmode != IEEE80211_M_STA) {
         quiet = txInQuiet = 0;
         stalled = false;
+        itlFwQuietAll = 0;
+        itlFwPoked = false;
         return;
     }
     if (dataNow) {
+        itlFwQuietAll = 0;
+        itlFwPoked = false;
         if (stalled) {
             itlFwEvent('R', (int)quiet, probed ? 1 : 0);
             stalled = false;
@@ -16719,8 +16756,26 @@ void itlFwWatchTick()
         quiet = txInQuiet = 0;
         return;
     }
-    if (!mgmtNow)
-        return;               // no beacons either: not this failure
+    if (!mgmtNow) {
+        // Neither data nor beacons: the whole device went quiet (the 26 Dec failures). Poke once per episode.
+        ++itlFwQuietAll;
+        if (itlFwQuietAll >= 5 && !itlFwPoked) {
+            itlFwPoked = true;
+            stalled = true;
+            quiet = itlFwQuietAll;
+            ++itlFw.stalls;
+            itlFw.stallSec = itlFwSec;
+            itlFwEvent('Z', (int)itlFwQuietAll, (int)itlFw.intrN);
+            if (itlDiagMask & 2) {
+                itlFwProbe = 2;
+                ItlIwx *that = container_of(sc, ItlIwx, com);
+                that->iwx_add_task(sc, systq, &sc->fwdiag_task);
+            }
+        }
+        return;
+    }
+    itlFwQuietAll = 0;                  // a beacon came: the episode (if any) is over; the poke may happen again
+    itlFwPoked = false;
     ++quiet;
     if (txNow)
         ++txInQuiet;
@@ -16731,6 +16786,7 @@ void itlFwWatchTick()
         itlFwEvent('S', (int)quiet, (int)itlFw.timSet);
         if ((itlDiagMask & 2) && !probed && !itlFwCam) {
             probed = true;
+            itlFwProbe = 1;
             ItlIwx *that = container_of(sc, ItlIwx, com);
             that->iwx_add_task(sc, systq, &sc->fwdiag_task);
         }
@@ -16752,6 +16808,29 @@ iwx_fwdiag_task(void *arg)
     if (sc->sc_flags & IWX_FLAG_SHUTDOWN)
         return;
     struct ieee80211com *ic = &sc->sc_ic;
+    if (itlFwProbe == 2) {
+        // Is the device still producing frames that nobody picked up? Run the RX handler by hand and open the mask.
+        uint32_t hw = 0;
+        if (sc->rxq.stat) {
+            if (sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210)
+                hw = le16toh(*(uint16_t *)(sc->rxq.stat)) & 0xfff;
+            else
+                hw = le16toh(((struct iwx_rb_status *)sc->rxq.stat)->closed_rb_num) & 0xfff;
+            hw &= (IWX_RX_MQ_RING_COUNT - 1);
+        }
+        const unsigned cur = (unsigned)sc->rxq.cur;
+        itlFwEvent('K', (int)hw, (int)cur);
+        ++itlFw.pokes;
+        if (hw != cur)
+            ++itlFw.pokesWithWork;
+        that->iwx_notif_intr(sc);
+        if (sc->sc_msix)
+            IWX_WRITE(sc, IWX_CSR_MSIX_AUTOMASK_ST_AD, 1);
+        else
+            that->iwx_restore_interrupts(sc);
+        itlFwEvent('k', (int)sc->rxq.cur, 0);
+        return;
+    }
     if (ic->ic_state != IEEE80211_S_RUN || ic->ic_bss == NULL)
         return;
     itlFwCam = 1;
@@ -25919,6 +25998,8 @@ iwx_intr(OSObject *object, IOInterruptEventSource* sender, int count)
     struct iwx_softc *sc = &that->com;
     int handled = 0;
     int r1, r2, rv = 0;
+    ++itlFw.intrN;
+    itlFw.intrLast = itlFwSec;
     
 //    IWX_WRITE(&that->com, IWX_CSR_INT_MASK, 0);
     
@@ -25927,8 +26008,10 @@ iwx_intr(OSObject *object, IOInterruptEventSource* sender, int count)
         int tmp;
         
         tmp = htole32(ict[sc->ict_cur]);
-        if (!tmp)
+        if (!tmp) {
+            ++itlFw.intrIdle;
             goto out_ena;
+        }
         
         /*
          * ok, there was something.  keep plowing until we have all.
@@ -25951,11 +26034,15 @@ iwx_intr(OSObject *object, IOInterruptEventSource* sender, int count)
         r1 = (0xff & r1) | ((0xff00 & r1) << 16);
     } else {
         r1 = IWX_READ(sc, IWX_CSR_INT);
-        if (r1 == 0xffffffff || (r1 & 0xfffffff0) == 0xa5a5a5a0)
+        if (r1 == 0xffffffff || (r1 & 0xfffffff0) == 0xa5a5a5a0) {
+            ++itlFw.intrBadRead;               // the interrupt stays masked from here on (goto out, no restore)
+            itlFwEvent('r', (int)(r1 & 0xffff), 0);
             goto out;
+        }
         r2 = IWX_READ(sc, IWX_CSR_FH_INT_STATUS);
     }
     if (r1 == 0 && r2 == 0) {
+        ++itlFw.intrIdle;
         goto out_ena;
     }
     
@@ -26073,6 +26160,8 @@ iwx_intr_msix(OSObject *object, IOInterruptEventSource* sender, int count)
     struct iwx_softc *sc = &that->com;
     uint32_t inta_fh, inta_hw;
     int vector = 0;
+    ++itlFw.intrN;
+    itlFw.intrLast = itlFwSec;
     
     inta_fh = IWX_READ(sc, IWX_CSR_MSIX_FH_INT_CAUSES_AD);
     inta_hw = IWX_READ(sc, IWX_CSR_MSIX_HW_INT_CAUSES_AD);

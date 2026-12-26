@@ -829,6 +829,8 @@ struct itl_fw {
 	int psDev, psMac;   /* power-save flags the driver sent last (device command, MAC command) */
 	uint32_t camSwitches, stalls, stallSec, lastDataSec, lastMgmtSec, moreData;
 	uint32_t timBeacons, timSet, timLastSet, timLastBeacon, timAid, timMcast, timDtimCnt, timDtimPer;
+	uint32_t intrN, intrLast, intrIdle, intrBadRead;   /* interrupt handler: entries, last second, empty causes, 0xffffffff reads */
+	uint32_t pokes, pokesWithWork;                     /* diagnostic RX/interrupt pokes after a total stall, and how many found frames waiting */
 };
 extern struct itl_fw itlFw;
 void itlFwEvent(char tag, int a, int b);
