@@ -17666,6 +17666,7 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
 {
 #endif
     XYLog("%s\n", __FUNCTION__);
+    itlFwEvent('s', bgscan, 0);     // a scan is being started (bgscan 1 = connected), scan command version
     struct ieee80211com *ic = &sc->sc_ic;
     int scanSSIDLength = ic->ic_des_esslen;
     const uint8_t *scanSSID = ic->ic_des_essid;
@@ -17917,6 +17918,7 @@ int ItlIwx::
 iwx_umac_scan_v12(struct iwx_softc *sc, int bgscan)
 {
     XYLog("%s\n", __FUNCTION__);
+    itlFwEvent('s', bgscan, 12);     // a scan is being started (bgscan 1 = connected), scan command version
     struct ieee80211com *ic = &sc->sc_ic;
     int scanSSIDLength = ic->ic_des_esslen;
     const uint8_t *scanSSID = ic->ic_des_essid;
@@ -18081,6 +18083,7 @@ int ItlIwx::
 iwx_umac_scan_v14(struct iwx_softc *sc, int bgscan)
 {
     XYLog("%s\n", __FUNCTION__);
+    itlFwEvent('s', bgscan, 14);     // a scan is being started (bgscan 1 = connected), scan command version
     struct ieee80211com *ic = &sc->sc_ic;
     int scanSSIDLength = ic->ic_des_esslen;
     const uint8_t *scanSSID = ic->ic_des_essid;
@@ -18999,6 +19002,7 @@ int ItlIwx::
 iwx_scan_abort(struct iwx_softc *sc)
 {
     XYLog("%s\n", __FUNCTION__);
+    itlFwEvent('a', 0, (int)sc->sc_flags);
     int err;
     
     err = iwx_umac_scan_abort(sc);
@@ -25089,18 +25093,22 @@ iwx_nic_error(struct iwx_softc *sc)
     if (base < 0x400000) {
         XYLog("%s: Invalid error log pointer 0x%08x\n",
               DEVNAME(sc), base);
+        itlFwEvent('x', 1, (int)base);
         return;
     }
     
     if (iwx_read_mem(sc, base, &table, sizeof(table)/sizeof(uint32_t))) {
         XYLog("%s: reading errlog failed\n", DEVNAME(sc));
+        itlFwEvent('x', 2, 0);
         return;
     }
     
     if (!table.valid) {
         XYLog("%s: errlog not found, skipping\n", DEVNAME(sc));
+        itlFwEvent('x', 3, 0);
         return;
     }
+    itlFwEvent('Y', (int)table.error_id, (int)table.data1);   // firmware's own error code and first data word
     if (itlFwCrashRec) {   // kept across the restart
         ItlFwCrashRecord &r = itlFwCrashRecords[itlFwCrashCount % 4];
         r = ItlFwCrashRecord{awdlUptimeUS(), sc->sc_generation, table.valid, table.error_id, table.trm_hw_status0,
@@ -25548,6 +25556,7 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                 break;
                 
             case IWX_SCAN_COMPLETE_UMAC: {
+                itlFwEvent('c', 0, (int)sc->sc_flags);   // a scan the firmware ran has finished
                 struct iwx_umac_scan_complete *notif;
                 SYNC_RESP_STRUCT(notif, pkt, struct iwx_umac_scan_complete *);
 #ifndef AIRPORT_WCL
@@ -25589,6 +25598,7 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
             }
                 
             case IWX_SCAN_ITERATION_COMPLETE_UMAC: {
+                itlFwEvent('i', 0, 0);
                 struct iwx_umac_scan_iter_complete_notif *notif;
                 SYNC_RESP_STRUCT(notif, pkt, struct iwx_umac_scan_iter_complete_notif *);
 #ifndef AIRPORT_WCL
