@@ -19521,6 +19521,18 @@ iwx_rs_init(struct iwx_softc *sc, struct iwx_node *in, bool update)
     cfg_cmd.max_ch_width = update ? iwx_rs_fw_bw_from_sta_bw(ni->ni_chw) : IWX_RATE_MCS_CHAN_WIDTH_20;
     cfg_cmd.chains = iwx_rs_fw_set_active_chains(iwx_fw_valid_tx_ant(sc));
     cfg_cmd.flags = iwx_rs_fw_get_config_flags(sc);
+    // itlwm_6g diagnostics, on a 6 GHz BSS only: bit 131072 limits the transmit width the firmware's rate control may
+    // use to 20 MHz, bit 262144 limits it to MCS 0-7 (the firmware keeps choosing the rate inside these limits).
+    if ((iwx_6g_mask & (131072 | 262144)) && ni->ni_chan != NULL && IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)) {
+        if (iwx_6g_mask & 131072)
+            cfg_cmd.max_ch_width = IWX_TLC_MNG_CH_WIDTH_20MHZ;
+        if (iwx_6g_mask & 262144) {
+            for (size_t nss = 0; nss < nitems(cfg_cmd.ht_rates); nss++)
+                for (size_t bw = 0; bw < nitems(cfg_cmd.ht_rates[0]); bw++)
+                    cfg_cmd.ht_rates[nss][bw] &= htole16(0x00ff);
+        }
+        itlFwEvent('m', (iwx_6g_mask & 131072) ? 1 : 0, (iwx_6g_mask & 262144) ? 1 : 0);
+    }
     if ((ni->ni_flags & IEEE80211_NODE_HE) == 0) {
         if (ieee80211_node_supports_ht_sgi20(ni))
             cfg_cmd.sgi_ch_width_supp = (1 << IWX_TLC_MNG_CH_WIDTH_20MHZ);
