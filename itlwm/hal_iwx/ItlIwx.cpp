@@ -18942,6 +18942,14 @@ int ItlIwx::submitNativeScan()
     auto *sc = &com;
     const uint32_t uid = nativeScan.uid;
     const int generation = sc->sc_generation;
+    // itlwm_6g bit 65536 (diagnostic): while connected on 6 GHz, macOS's periodic background scans are answered as
+    // finished without asking the firmware to leave the channel.
+    if ((iwx_6g_mask & 65536) && sc->sc_ic.ic_state == IEEE80211_S_RUN && sc->sc_ic.ic_bss != NULL &&
+        sc->sc_ic.ic_bss->ni_chan != NULL && IEEE80211_IS_CHAN_6GHZ(sc->sc_ic.ic_bss->ni_chan)) {
+        itlFwEvent('g', 1, 0);
+        nativeScan.finish(0);
+        return 0;
+    }
     nativeScan.submitted = true;
     const bool connected = sc->sc_ic.ic_state == IEEE80211_S_RUN;
     sc->sc_flags |= connected ? IWX_FLAG_BGSCAN : IWX_FLAG_SCANNING;
@@ -19056,6 +19064,11 @@ iwx_bgscan(struct ieee80211com *ic)
 #endif
     if (sc->sc_flags & IWX_FLAG_SCANNING)
         return 0;
+    if ((iwx_6g_mask & 65536) && ic->ic_bss != NULL && ic->ic_bss->ni_chan != NULL &&
+        IEEE80211_IS_CHAN_6GHZ(ic->ic_bss->ni_chan)) {
+        itlFwEvent('g', 2, 0);       // itlwm_6g bit 65536: no background scan while connected on 6 GHz
+        return EBUSY;
+    }
     
     err = that->iwx_umac_scan(sc, 1);
     if (err) {
