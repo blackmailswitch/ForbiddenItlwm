@@ -9,7 +9,7 @@ Each target is a separate kext; never load one on the other macOS version."""
 import argparse,concurrent.futures,hashlib,os,plistlib,re,subprocess,sys
 from pathlib import Path
 R=Path(__file__).resolve().parents[1]
-NAME='AirportItlwm';ID='org.itlwm.AirportItlwm';VER='0.8.0'
+NAME='AirportItlwm';ID='org.itlwm.AirportItlwm';VER='2.3.1'
 # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
 TARGETS={
     'tahoe':dict(io80211='__MAC_26_0',marker='airportItlwm-0.8.0-beta.3',skip=('macOS15','macOS14')),
