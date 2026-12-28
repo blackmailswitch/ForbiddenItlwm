@@ -1914,6 +1914,7 @@ IOReturn ItlAWDLInterface::initializeNetwork(IO80211Controller *controller,
 void itlFwWatchTick();
 void itlFwStateText(char *buf, size_t size);
 void itlFwIrqText(char *buf, size_t size);
+void itlRxRateText(char *buf, size_t size);
 
 IO80211VirtualInterface *AirportItlwm::createVirtualInterface(ether_addr *address, UInt role)
 {
@@ -2750,6 +2751,11 @@ void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
             setProperty("ItlwmFwSt", fw);
             itlFwIrqText(fw, sizeof(fw));
             setProperty("ItlwmFwIrq", fw);
+            {
+                static char rr[700];
+                itlRxRateText(rr, sizeof(rr));
+                setProperty("ItlwmRxRate", rr);
+            }
         }
         itlDbgText(0, dbg, sizeof(dbg));
         setProperty("ItlwmDbgRx", dbg);

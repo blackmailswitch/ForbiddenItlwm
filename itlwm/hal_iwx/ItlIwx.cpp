@@ -5602,6 +5602,9 @@ iwx_setup_he_rates(struct iwx_softc *sc)
         IEEE80211_HE_PHY_CAP9_RX_FULL_BW_SU_USING_MU_WITH_COMP_SIGB |
         IEEE80211_HE_PHY_CAP9_RX_FULL_BW_SU_USING_MU_WITH_NON_COMP_SIGB;
     ic->ic_he_mcs_nss_supp.rx_mcs_80 = htole16(rx > 1 ? 0xfffa : 0xfffe);
+    /* Diagnostic itlwm_6g bit 524288: advertise HE-MCS 0-7 only on receive (2 bits per stream: 0 = MCS 0-7). */
+    if (iwx_6g_mask & 524288)
+        ic->ic_he_mcs_nss_supp.rx_mcs_80 = htole16(rx > 1 ? 0xfff0 : 0xfffc);
     ic->ic_he_mcs_nss_supp.tx_mcs_80 = htole16(tx > 1 ? 0xfffa : 0xfffe);
     if (sc->sc_nvm.vht160_supported) {
         ic->ic_he_cap_elem.phy_cap_info[0] |= IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;
@@ -12532,6 +12535,64 @@ awdlRxTask(void *arg)
         timeout_add_usec(&awdlRxTimer, nextDelay);
 }
 
+// RX rate journal (ItlwmRxRate): what rate/width the AP used for the data frames we received, per second, plus a
+// histogram. Answers "what did the AP send us just before the data stopped".
+struct itlRxRateSlot { uint32_t sec, n, last, maxMcs; };
+static itlRxRateSlot itlRxRateRing[40];
+static uint32_t itlRxRateHeMcs[12], itlRxRateMod[8], itlRxRateWid[8], itlRxRateLastSec, itlRxRateLast;
+static void itlRxRateNote(uint32_t r)
+{
+    const uint32_t sec = itlFwSec ? itlFwSec : 1;
+    itlRxRateSlot *s = &itlRxRateRing[sec % 40];
+    const uint32_t mod = (r & IWX_RATE_MCS_MOD_TYPE_MSK) >> IWX_RATE_MCS_MOD_TYPE_POS;
+    const uint32_t mcs = r & IWX_RATE_MCS_CODE_MSK;
+    if (s->sec != sec) { s->sec = sec; s->n = 0; s->maxMcs = 0; }
+    ++s->n;
+    s->last = r;
+    if (mcs > s->maxMcs) s->maxMcs = mcs;
+    ++itlRxRateMod[mod & 7];
+    ++itlRxRateWid[((r & IWX_RATE_MCS_CHAN_WIDTH_MSK) >> IWX_RATE_MCS_CHAN_WIDTH_POS) & 7];
+    if (mod == 4 && mcs < 12) ++itlRxRateHeMcs[mcs];
+    itlRxRateLastSec = sec;
+    itlRxRateLast = r;
+}
+static void itlRxRateFmt(char *b, size_t n, uint32_t r)
+{
+    snprintf(b, n, "t%um%un%uw%u", (unsigned)((r & IWX_RATE_MCS_MOD_TYPE_MSK) >> IWX_RATE_MCS_MOD_TYPE_POS),
+             (unsigned)(r & IWX_RATE_MCS_CODE_MSK), (unsigned)((r & IWX_RATE_MCS_NSS_MSK) ? 2 : 1),
+             (unsigned)((r & IWX_RATE_MCS_CHAN_WIDTH_MSK) >> IWX_RATE_MCS_CHAN_WIDTH_POS));
+}
+// t = modulation (1 legacy OFDM, 2 HT, 3 VHT, 4 HE), m = MCS, n = streams, w = width (0 20, 1 40, 2 80, 3 160);
+// per second: <sec>:<last rate>/max MCS x frames.
+void itlRxRateText(char *buf, size_t size)
+{
+    size_t l = 0;
+    char f[24];
+    buf[0] = '\0';
+    itlRxRateFmt(f, sizeof(f), itlRxRateLast);
+    l += snprintf(buf + l, size - l, "last=%u:%s mod=", itlRxRateLastSec, f);
+    for (int i = 0; i < 8; i++)
+        if (itlRxRateMod[i] && l + 20 < size)
+            l += snprintf(buf + l, size - l, "%d:%u ", i, itlRxRateMod[i]);
+    l += snprintf(buf + l, size - l, "w=");
+    for (int i = 0; i < 8; i++)
+        if (itlRxRateWid[i] && l + 20 < size)
+            l += snprintf(buf + l, size - l, "%d:%u ", i, itlRxRateWid[i]);
+    l += snprintf(buf + l, size - l, "he=");
+    for (int i = 0; i < 12; i++)
+        if (itlRxRateHeMcs[i] && l + 20 < size)
+            l += snprintf(buf + l, size - l, "%d:%u ", i, itlRxRateHeMcs[i]);
+    l += snprintf(buf + l, size - l, "| ");
+    const uint32_t now = itlFwSec;
+    for (uint32_t d = 24; d > 0 && l + 40 < size; d--) {
+        if (now < d) continue;
+        const itlRxRateSlot *s = &itlRxRateRing[(now - d + 1) % 40];
+        if (s->sec != now - d + 1 || !s->n) continue;
+        itlRxRateFmt(f, sizeof(f), s->last);
+        l += snprintf(buf + l, size - l, "%u:%s^%ux%u ", s->sec, f, s->maxMcs, s->n);
+    }
+}
+
 void ItlIwx::
 iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
              uint32_t rx_pkt_status, int is_shortpre, int rate_n_flags,
@@ -13210,6 +13271,8 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
         const uint8_t fc0 = mbuf_len(m) ? mtod(m, const uint8_t *)[0] : 0;
         if ((fc0 & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA) {
             ++itlDbg.rxData;
+            if (sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210)
+                itlRxRateNote(uint32_t(rate_n_flags));
             itlFw.lastDataSec = itlFwSec;
             if (mbuf_len(m) >= 2 && (mtod(m, const uint8_t *)[1] & IEEE80211_FC1_MORE_DATA))
                 ++itlFw.moreData;
