@@ -5266,6 +5266,7 @@ uint32_t *channel_profile_v4, int nchan_profile)
                 c6->ic_freq = 0;
                 c6->ic_flags = 0;
                 clrbit(ic->ic_6ghz_bw80, idx6 - IEEE80211_6GHZ_CHAN_BASE);
+                clrbit(ic->ic_6ghz_bw160, idx6 - IEEE80211_6GHZ_CHAN_BASE);
                 clrbit(ic->ic_chan_avail, idx6);
                 clrbit(ic->ic_chan_active, idx6);
                 continue;
@@ -5275,6 +5276,10 @@ uint32_t *channel_profile_v4, int nchan_profile)
                 setbit(ic->ic_6ghz_bw80, idx6 - IEEE80211_6GHZ_CHAN_BASE);
             else
                 clrbit(ic->ic_6ghz_bw80, idx6 - IEEE80211_6GHZ_CHAN_BASE);
+            if (f & IWX_NVM_CHANNEL_160MHZ)
+                setbit(ic->ic_6ghz_bw160, idx6 - IEEE80211_6GHZ_CHAN_BASE);
+            else
+                clrbit(ic->ic_6ghz_bw160, idx6 - IEEE80211_6GHZ_CHAN_BASE);
             if (!(f & IWX_NVM_CHANNEL_ACTIVE))
                 c6->ic_flags |= IEEE80211_CHAN_PASSIVE;
             c6->ic_freq = ieee80211_ieee2mhz(iwx_nvm_channels_6ghz[i],
@@ -5588,6 +5593,7 @@ iwx_setup_he_rates(struct iwx_softc *sc)
     ic->ic_he_cap_elem.mac_cap_info[0] = IEEE80211_HE_MAC_CAP0_HTC_HE;
     ic->ic_he_cap_elem.mac_cap_info[1] = IEEE80211_HE_MAC_CAP1_TF_MAC_PAD_DUR_16US;
     ic->ic_he_cap_elem.mac_cap_info[2] = IEEE80211_HE_MAC_CAP2_32BIT_BA_BITMAP;
+    ic->ic_he_cap_elem.mac_cap_info[3] = (3 << 3); /* MAX_AMPDU_LEN_EXP = 3 (1MB A-MPDU on 6GHz) */
     ic->ic_he_cap_elem.mac_cap_info[4] = IEEE80211_HE_MAC_CAP4_AMDSU_IN_AMPDU;
     if (ic->ic_htcaps & IEEE80211_HTCAP_CBW20_40)
         ic->ic_he_cap_elem.phy_cap_info[0] |= IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G;

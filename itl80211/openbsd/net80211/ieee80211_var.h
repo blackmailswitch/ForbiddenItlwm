@@ -541,6 +541,7 @@ struct ieee80211com {
 	struct ieee80211_channel *ic_des_chan;	/* desired channel */
 	u_int8_t		ic_des_bssid[IEEE80211_ADDR_LEN];
 	u_int8_t		ic_6ghz_bw80[16];	/* bit per 6 GHz channel (idx-182): regulatory allows 80 MHz */
+	u_int8_t		ic_6ghz_bw160[16];	/* bit per 6 GHz channel (idx-182): regulatory allows 160 MHz */
 #ifdef USE_APPLE_SUPPLICANT
 	u_int8_t		ic_rsn_ie_override[257];
 #endif

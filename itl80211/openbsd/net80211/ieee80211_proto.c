@@ -1003,7 +1003,8 @@ ieee80211_he6_width(struct ieee80211com *ic, struct ieee80211_node *ni, int *ccf
     for (int i = 0; i < n; i++) {
         int ch = first + 4 * i;
         if (ch < 1 || ch > 233 || ic->ic_channels[IEEE80211_6GHZ_IDX(ch)].ic_freq == 0 ||
-            (width >= 80 && !isset(ic->ic_6ghz_bw80, IEEE80211_6GHZ_IDX(ch) - IEEE80211_6GHZ_CHAN_BASE)))
+            ((width == 80 && !isset(ic->ic_6ghz_bw80, IEEE80211_6GHZ_IDX(ch) - IEEE80211_6GHZ_CHAN_BASE)) ||
+             (width == 160 && !isset(ic->ic_6ghz_bw160, IEEE80211_6GHZ_IDX(ch) - IEEE80211_6GHZ_CHAN_BASE))))
             return 20;
         if (ch == pri)
             has_primary = 1;
@@ -1050,20 +1051,22 @@ ieee80211_he_negotiate(struct ieee80211com *ic, struct ieee80211_node *ni)
         ni->ni_chan->ic_center_freq1 = w6 > 20 ? (u_int16_t)(5950 + 5 * ccf) : ni->ni_chan->ic_freq;
         ni->ni_chan->ic_center_freq2 = 0;
     }
-    bool width_ok = ni->ni_chw == IEEE80211_CHAN_WIDTH_20;
-    if (ni->ni_chw == IEEE80211_CHAN_WIDTH_40)
-        width_ok = widths & (IEEE80211_IS_CHAN_2GHZ(ni->ni_chan) ?
-            IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G :
-            IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G);
-    if (ni->ni_chw == IEEE80211_CHAN_WIDTH_80)
-        width_ok = widths & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G;
-    if (ni->ni_chw == IEEE80211_CHAN_WIDTH_160) {
-        uint16_t tx160 = ieee80211_he_mcs_intersection(
-            le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_160), le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_160));
-        uint16_t rx160 = ieee80211_he_mcs_intersection(
-            le16toh(ic->ic_he_mcs_nss_supp.rx_mcs_160), le16toh(ni->ni_he_mcs_nss_supp.tx_mcs_160));
-        width_ok = (widths & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G) &&
-            (tx160 & 3) != 3 && (rx160 & 3) != 3;
+    bool width_ok = ni->ni_chw == IEEE80211_CHAN_WIDTH_20 || six;
+    if (!six) {
+        if (ni->ni_chw == IEEE80211_CHAN_WIDTH_40)
+            width_ok = widths & (IEEE80211_IS_CHAN_2GHZ(ni->ni_chan) ?
+                IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G :
+                IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G);
+        if (ni->ni_chw == IEEE80211_CHAN_WIDTH_80)
+            width_ok = widths & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G;
+        if (ni->ni_chw == IEEE80211_CHAN_WIDTH_160) {
+            uint16_t tx160 = ieee80211_he_mcs_intersection(
+                le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_160), le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_160));
+            uint16_t rx160 = ieee80211_he_mcs_intersection(
+                le16toh(ic->ic_he_mcs_nss_supp.rx_mcs_160), le16toh(ni->ni_he_mcs_nss_supp.tx_mcs_160));
+            width_ok = (widths & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G) &&
+                (tx160 & 3) != 3 && (rx160 & 3) != 3;
+        }
     }
     if (!width_ok) {
         ni->ni_chw = IEEE80211_CHAN_WIDTH_20;
