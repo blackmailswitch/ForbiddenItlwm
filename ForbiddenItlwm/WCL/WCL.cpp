@@ -1173,7 +1173,13 @@ IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork()
     // Tell the AP we're leaving, as setDISASSOCIATE (the non-WCL path) does. net80211's RUN -> SCAN is its
     // beacon-miss transition and sends nothing, so the AP kept this Mac associated: the next join's
     // authentication was answered with a disassociation and that attempt failed after 10 s.
-    if (ic->ic_state > IEEE80211_S_AUTH && ic->ic_bss != NULL)
+    //
+    // On a network with protected management frames (6 GHz needs them, WPA3) the AP discards an unprotected
+    // deauthentication, keeps this Mac associated and then refuses its next join. While connected the HAL sends
+    // the deauthentication protected with the pairwise key (#130) and waits for it to go out.
+    if (ic->ic_state == IEEE80211_S_RUN && ic->ic_bss != NULL && fHalService)
+        fHalService->leaveNetwork();
+    else if (ic->ic_state > IEEE80211_S_AUTH && ic->ic_bss != NULL)
         IEEE80211_SEND_MGMT(ic, ic->ic_bss, IEEE80211_FC0_SUBTYPE_DEAUTH, IEEE80211_REASON_AUTH_LEAVE);
     if (ic->ic_state > IEEE80211_S_SCAN)
         ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
