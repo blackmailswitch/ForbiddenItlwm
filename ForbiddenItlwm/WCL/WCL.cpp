@@ -1119,6 +1119,7 @@ void AirportItlwmSkywalkInterface::finishWCLJoin(uint16_t status, uint16_t reaso
 {
     if (!joinPending)
         return;
+    itlMlmeEvent('-', 'J', status, reason, (int)driverStatus, NULL);
     if (!status)
         steerActive = false;
     if (ieee80211com *steerIc = fHalService->get80211Controller())

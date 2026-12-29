@@ -818,6 +818,8 @@ extern struct itl_dbg itlDbg;
 void itlDbgClassify(mbuf_t m, int tx);
 void itlDbgText(int part, char *buf, size_t size);
 void itlBaEvent(char c, int tid, int extra);
+extern char itlMlmeEv[1200];
+void itlMlmeEvent(char dir, char tag, int a, int b, int c, const uint8_t *addr);
 extern char itlFwEv[600];
 extern uint32_t itlFwSec, itlDiagMask;
 #define ITL_FW_NTF 40

@@ -2316,7 +2316,26 @@ ieee80211_send_mgmt(struct ieee80211com *ic, struct ieee80211_node *ni,
 		/* NOTREACHED */
 	}
 
+	switch (type) {
+	case IEEE80211_FC0_SUBTYPE_AUTH:
+		itlMlmeEvent('T', 'a', ieee80211_node_allow_wpa3(ic, ni) ? 3 : 0, arg1 & 0xffff, arg1 >> 16, ni->ni_macaddr);
+		break;
+	case IEEE80211_FC0_SUBTYPE_ASSOC_REQ:
+	case IEEE80211_FC0_SUBTYPE_REASSOC_REQ:
+		itlMlmeEvent('T', 'q', type == IEEE80211_FC0_SUBTYPE_REASSOC_REQ, 0, 0, ni->ni_macaddr);
+		break;
+	case IEEE80211_FC0_SUBTYPE_DEAUTH:
+		itlMlmeEvent('T', 'x', arg1, (ni->ni_flags & IEEE80211_NODE_TXMGMTPROT) ? 1 : 0, 0, ni->ni_macaddr);
+		break;
+	case IEEE80211_FC0_SUBTYPE_DISASSOC:
+		itlMlmeEvent('T', 'y', arg1, (ni->ni_flags & IEEE80211_NODE_TXMGMTPROT) ? 1 : 0, 0, ni->ni_macaddr);
+		break;
+	default:
+		break;
+	}
 	ret = ieee80211_mgmt_output(ifp, ni, m, type);
+	if (ret != 0)
+		itlMlmeEvent('T', 'E', type >> 4, ret, 0, NULL);
 	if (ret == 0) {
 		if (timer)
 			ic->ic_mgt_timer = timer;

@@ -2735,6 +2735,7 @@ void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
         setProperty("ItlwmRxStats", itlRxStats);
         setProperty("ItlwmBaStats", itlBaStats);
         setProperty("ItlwmBaEv", itlBaEv);
+        setProperty("ItlwmMlme", itlMlmeEv);
         // Firmware/link journals of the diagnostic build (ItlwmFw*): see itlFwText in ieee80211.c and itlFwWatchTick.
         {
             static char fw[400];

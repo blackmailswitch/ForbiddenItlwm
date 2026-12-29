@@ -329,6 +329,7 @@ char itlTxStats[200];
 char itlRxStats[240];
 char itlBaStats[300];
 char itlBaEv[400];
+char itlMlmeEv[1200];  /* management-plane journal (auth/assoc/deauth/disassoc/state) published as ItlwmMlme */
 char itlSeries[800];   /* per-second TX/RX series published as ItlwmSeries */
 char itlFwEv[600];     /* firmware/link event ring published as ItlwmFwEv */
 uint32_t itlFwSec;     /* seconds since the driver started (set by the watchdog) */
@@ -411,6 +412,36 @@ itlBaEvent(char c, int tid, int extra)
 		len -= drop;
 	}
 	memcpy(itlBaEv + len, tmp, n + 1);
+}
+
+/*
+ * Management-plane journal (ItlwmMlme): "<sec>:<dir><tag><a>.<b>.<c>[@<last byte of the peer address>] ".
+ * dir T = we sent it, R = we received it, - = our own event. Tags:
+ *   a auth (a algorithm 0 open/3 SAE, b sequence, c status)      q assoc/reassoc request (a 1 = reassoc)
+ *   r assoc response (a status, b reassoc)                       x deauth (a reason, T: b 1 = protected)
+ *   y disassoc (a reason, T: b 1 = protected)                    N state change (a old, b new, c mgt)
+ *   z assoc response discarded (a our state)                     E send error (a subtype>>4, b errno)
+ *   J WCL join finished (a status, b reason, c driver status)
+ * States: 0 INIT, 1 SCAN, 2 AUTH, 3 ASSOC, 4 RUN.
+ */
+void
+itlMlmeEvent(char dir, char tag, int a, int b, int c, const uint8_t *addr)
+{
+	char tmp[48];
+	int n;
+	if (addr != NULL)
+		n = snprintf(tmp, sizeof(tmp), "%u:%c%c%d.%d.%d@%02x ", itlFwSec, dir, tag, a, b, c, addr[5]);
+	else
+		n = snprintf(tmp, sizeof(tmp), "%u:%c%c%d.%d.%d ", itlFwSec, dir, tag, a, b, c);
+	size_t len = strlen(itlMlmeEv);
+	if (n <= 0 || n >= (int)sizeof(tmp))
+		return;
+	if (len + n >= sizeof(itlMlmeEv)) {
+		size_t drop = sizeof(itlMlmeEv) / 2;
+		memmove(itlMlmeEv, itlMlmeEv + drop, len - drop + 1);
+		len -= drop;
+	}
+	memcpy(itlMlmeEv + len, tmp, n + 1);
 }
 
 /* Ring of firmware/link events (ItlwmFwEv): "<sec>:<tag><a>.<b> ". */

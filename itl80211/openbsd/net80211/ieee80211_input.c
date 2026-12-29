@@ -2471,6 +2471,7 @@ ieee80211_recv_auth(struct ieee80211com *ic, mbuf_t m,
     algo   = LE_READ_2(frm); frm += 2;
     seq    = LE_READ_2(frm); frm += 2;
     status = LE_READ_2(frm); frm += 2;
+    itlMlmeEvent('R', 'a', algo, seq, status, wh->i_addr2);
     DPRINTF(("auth %d seq %d from %s\n", algo, seq,
              ether_sprintf((u_int8_t *)wh->i_addr2)));
     
@@ -2875,6 +2876,7 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
     
     if (ic->ic_opmode != IEEE80211_M_STA ||
         ic->ic_state != IEEE80211_S_ASSOC) {
+        itlMlmeEvent('R', 'z', ic->ic_state, reassoc, 0, NULL);
         ic->ic_stats.is_rx_mgtdiscard++;
         return;
     }
@@ -2890,6 +2892,7 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
     
     capinfo = LE_READ_2(frm); frm += 2;
     status =  LE_READ_2(frm); frm += 2;
+    itlMlmeEvent('R', 'r', status, reassoc, 0, wh->i_addr2);
 
     ic->ic_assoc_status = status;
 #ifndef AIRPORT_WCL
@@ -3106,6 +3109,7 @@ ieee80211_recv_deauth(struct ieee80211com *ic, mbuf_t m,
     
     reason = LE_READ_2(frm);
     itlBaEvent('X', reason, 0);
+    itlMlmeEvent('R', 'x', reason, 0, 0, wh->i_addr2);
 
     XYLog("Deauth received, reason %d\n", reason);
     ic->ic_deauth_reason = reason;
@@ -3173,6 +3177,7 @@ ieee80211_recv_disassoc(struct ieee80211com *ic, mbuf_t m,
     
     reason = LE_READ_2(frm);
     itlBaEvent('X', reason, 1);
+    itlMlmeEvent('R', 'y', reason, 0, 0, wh->i_addr2);
     
     XYLog("Disassoc received, reason %d\n", reason);
     
