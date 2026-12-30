@@ -18765,6 +18765,8 @@ iwx_mac_ctxt_cmd_common(struct iwx_softc *sc, struct iwx_node *in,
         cmd->qos_flags |= htole32(IWX_MAC_QOS_FLG_TGN);
     } else if (ni->ni_flags & IEEE80211_NODE_HE) {
         cmd->qos_flags |= htole32(IWX_MAC_QOS_FLG_TGN);
+    } else if (ni->ni_flags & IEEE80211_NODE_HE) {
+        cmd->qos_flags |= htole32(IWX_MAC_QOS_FLG_TGN);
     }
     if (ic->ic_flags & IEEE80211_F_USEPROT)
         cmd->protection_flags |= htole32(IWX_MAC_PROT_FLG_TGG_PROTECT);
