@@ -17074,10 +17074,15 @@ iwx_add_sta_cmd(struct iwx_softc *sc, struct iwx_node *in, int update)
             add_sta_cmd.station_flags |= htole32(IWX_STA_FLG_MIMO_EN_SISO);
         
         if (in->in_ni.ni_flags & IEEE80211_NODE_HE) {
-            agg_size = in->in_ni.ni_vhtcaps &
-            IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK;
-            agg_size >>=
-            IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT;
+            if (in->in_ni.ni_chan != IEEE80211_CHAN_ANYC &&
+                IEEE80211_IS_CHAN_6GHZ(in->in_ni.ni_chan)) {
+                agg_size = 7;
+            } else {
+                agg_size = in->in_ni.ni_vhtcaps &
+                IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK;
+                agg_size >>=
+                IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT;
+            }
             agg_size += u8_get_bits(in->in_ni.ni_he_cap_elem.mac_cap_info[3],
                                     IEEE80211_HE_MAC_CAP3_MAX_AMPDU_LEN_EXP_MASK);
             add_sta_cmd.station_flags |=
@@ -18757,6 +18762,8 @@ iwx_mac_ctxt_cmd_common(struct iwx_softc *sc, struct iwx_node *in,
                 break;
         }
         
+        cmd->qos_flags |= htole32(IWX_MAC_QOS_FLG_TGN);
+    } else if (ni->ni_flags & IEEE80211_NODE_HE) {
         cmd->qos_flags |= htole32(IWX_MAC_QOS_FLG_TGN);
     }
     if (ic->ic_flags & IEEE80211_F_USEPROT)
