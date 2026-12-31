@@ -16888,7 +16888,7 @@ iwx_fwdiag_task(void *arg)
         ++itlFw.pokes;
         if (hw != cur)
             ++itlFw.pokesWithWork;
-        if (sc->sc_use_ict && sc->ict_dma.vaddr != NULL) {
+        if ((sc->sc_flags & IWX_FLAG_USE_ICT) && sc->ict_dma.vaddr != NULL) {
             uint32_t *ict = (uint32_t *)sc->ict_dma.vaddr;
             for (int j = 0; j < IWX_ICT_COUNT; j++) {
                 if (ict[j] != 0) {
