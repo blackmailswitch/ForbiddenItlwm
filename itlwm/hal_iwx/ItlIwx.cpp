@@ -16822,12 +16822,14 @@ void itlFwWatchTick()
     if (!mgmtNow) {
         // Neither data nor beacons: the whole device went quiet (the 26 Dec failures). Poke once per episode.
         ++itlFwQuietAll;
-        if (itlFwQuietAll >= 5 && !itlFwPoked) {
+        if (itlFwQuietAll >= 5 && (!itlFwPoked || (itlFwQuietAll % 5) == 0)) {
+            if (!itlFwPoked) {
+                stalled = true;
+                ++itlFw.stalls;
+                itlFw.stallSec = itlFwSec;
+            }
             itlFwPoked = true;
-            stalled = true;
             quiet = itlFwQuietAll;
-            ++itlFw.stalls;
-            itlFw.stallSec = itlFwSec;
             itlFwEvent('Z', (int)itlFwQuietAll, (int)itlFw.intrN);
             if (itlDiagMask & 2) {
                 itlFwProbe = 2;
@@ -16886,12 +16888,30 @@ iwx_fwdiag_task(void *arg)
         ++itlFw.pokes;
         if (hw != cur)
             ++itlFw.pokesWithWork;
+        if (sc->sc_use_ict && sc->ict_dma.vaddr != NULL) {
+            uint32_t *ict = (uint32_t *)sc->ict_dma.vaddr;
+            for (int j = 0; j < IWX_ICT_COUNT; j++) {
+                if (ict[j] != 0) {
+                    ict[j] = 0;
+                    sc->ict_cur = (j + 1) % IWX_ICT_COUNT;
+                }
+            }
+        }
+        const uint32_t csr_int = IWX_READ(sc, IWX_CSR_INT);
+        const uint32_t fh_int = IWX_READ(sc, IWX_CSR_FH_INT_STATUS);
+        if (csr_int != 0 && csr_int != 0xffffffff)
+            IWX_WRITE(sc, IWX_CSR_INT, csr_int | ~sc->sc_intmask);
+        if (fh_int != 0 && fh_int != 0xffffffff)
+            IWX_WRITE(sc, IWX_CSR_FH_INT_STATUS, fh_int);
+        IWX_WRITE_1(sc, IWX_CSR_INT_PERIODIC_REG, IWX_CSR_INT_PERIODIC_DIS);
         that->iwx_notif_intr(sc);
-        if (sc->sc_msix)
+        if (sc->sc_msix) {
             IWX_WRITE(sc, IWX_CSR_MSIX_AUTOMASK_ST_AD, 1);
-        else
+        } else {
+            IWX_WRITE_1(sc, IWX_CSR_INT_PERIODIC_REG, IWX_CSR_INT_PERIODIC_ENA);
             that->iwx_restore_interrupts(sc);
-        itlFwEvent('k', (int)sc->rxq.cur, 0);
+        }
+        itlFwEvent('k', (int)sc->rxq.cur, (int)(csr_int >> 16));
         return;
     }
     if (ic->ic_state != IEEE80211_S_RUN || ic->ic_bss == NULL)
