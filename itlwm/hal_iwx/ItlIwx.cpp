@@ -16847,9 +16847,9 @@ void itlFwWatchTick()
         ++itlFw.stalls;
         itlFw.stallSec = itlFwSec;
         itlFwEvent('S', (int)quiet, (int)itlFw.timSet);
-        if ((itlDiagMask & 2) && !probed && !itlFwCam) {
+        if ((itlDiagMask & 2) && (!probed || (quiet % 6) == 0)) {
             probed = true;
-            itlFwProbe = 1;
+            itlFwProbe = itlFwCam ? 3 : 1;
             ItlIwx *that = container_of(sc, ItlIwx, com);
             that->iwx_add_task(sc, systq, &sc->fwdiag_task);
         }
@@ -16896,6 +16896,26 @@ iwx_fwdiag_task(void *arg)
     }
     if (ic->ic_state != IEEE80211_S_RUN || ic->ic_bss == NULL)
         return;
+    if (itlFwProbe == 3) {
+        mbuf_t m = NULL;
+        int err = mbuf_gethdr(MBUF_DONTWAIT, MT_DATA, &m);
+        if (err == 0 && m != NULL) {
+            const size_t flen = sizeof(struct ieee80211_frame);
+            mbuf_setlen(m, flen);
+            mbuf_pkthdr_setlen(m, flen);
+            struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+            memset(wh, 0, flen);
+            wh->i_fc[0] = IEEE80211_FC0_VERSION_0 | IEEE80211_FC0_TYPE_DATA | IEEE80211_FC0_SUBTYPE_NODATA;
+            wh->i_fc[1] = IEEE80211_FC1_DIR_TODS;
+            IEEE80211_ADDR_COPY(wh->i_addr1, ic->ic_bss->ni_bssid);
+            IEEE80211_ADDR_COPY(wh->i_addr2, ic->ic_myaddr);
+            IEEE80211_ADDR_COPY(wh->i_addr3, ic->ic_bss->ni_bssid);
+            err = that->iwx_tx(sc, m, ic->ic_bss, EDCA_AC_VO, -1);
+        }
+        (void)that->iwx_power_mac_update_mode(sc, (struct iwx_node *)ic->ic_bss);
+        itlFwEvent('N', err, (int)itlFw.timSet);
+        return;
+    }
     itlFwCam = 1;
     const int e1 = that->iwx_power_update_device(sc);
     const int e2 = that->iwx_power_mac_update_mode(sc, (struct iwx_node *)ic->ic_bss);
@@ -19138,6 +19158,7 @@ iwx_bgscan(struct ieee80211com *ic)
         return 0;
     if ((iwx_6g_mask & 65536) && ic->ic_bss != NULL && ic->ic_bss->ni_chan != NULL &&
         IEEE80211_IS_CHAN_6GHZ(ic->ic_bss->ni_chan)) {
+        ic->ic_flags &= ~IEEE80211_F_BGSCAN;
         itlFwEvent('g', 2, 0);       // itlwm_6g bit 65536: no background scan while connected on 6 GHz
         return EBUSY;
     }
