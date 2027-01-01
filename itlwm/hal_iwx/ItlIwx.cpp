@@ -16888,21 +16888,16 @@ iwx_fwdiag_task(void *arg)
         ++itlFw.pokes;
         if (hw != cur)
             ++itlFw.pokesWithWork;
+        IWX_WRITE(sc, IWX_CSR_INT_MASK, 0);
         if ((sc->sc_flags & IWX_FLAG_USE_ICT) && sc->ict_dma.vaddr != NULL) {
             uint32_t *ict = (uint32_t *)sc->ict_dma.vaddr;
-            for (int j = 0; j < IWX_ICT_COUNT; j++) {
-                if (ict[j] != 0) {
-                    ict[j] = 0;
-                    sc->ict_cur = (j + 1) % IWX_ICT_COUNT;
-                }
-            }
+            for (int j = 0; j < IWX_ICT_COUNT; j++)
+                ict[j] = 0;
+            sc->ict_cur = 0;
         }
         const uint32_t csr_int = IWX_READ(sc, IWX_CSR_INT);
-        const uint32_t fh_int = IWX_READ(sc, IWX_CSR_FH_INT_STATUS);
-        if (csr_int != 0 && csr_int != 0xffffffff)
-            IWX_WRITE(sc, IWX_CSR_INT, csr_int | ~sc->sc_intmask);
-        if (fh_int != 0 && fh_int != 0xffffffff)
-            IWX_WRITE(sc, IWX_CSR_FH_INT_STATUS, fh_int);
+        IWX_WRITE(sc, IWX_CSR_INT, 0xffffffff);
+        IWX_WRITE(sc, IWX_CSR_FH_INT_STATUS, IWX_CSR_FH_INT_RX_MASK | IWX_CSR_FH_INT_TX_MASK);
         IWX_WRITE_1(sc, IWX_CSR_INT_PERIODIC_REG, IWX_CSR_INT_PERIODIC_DIS);
         that->iwx_notif_intr(sc);
         if (sc->sc_msix) {
