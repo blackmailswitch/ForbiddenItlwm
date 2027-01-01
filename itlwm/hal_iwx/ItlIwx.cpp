@@ -18821,7 +18821,7 @@ iwx_mac_ctxt_cmd_fill_sta(struct iwx_softc *sc, struct iwx_node *in,
     sta->dtim_interval = htole32(ni->ni_intval * ni->ni_dtimperiod);
     sta->dtim_reciprocal = htole32(iwx_reciprocal(sta->dtim_interval));
     sta->listen_interval = htole32(10);
-    sta->assoc_id = htole32(ni->ni_associd);
+    sta->assoc_id = htole32(ni->ni_associd & 0x3fff);
     sta->assoc_beacon_arrive_time = htole32(ni->ni_rstamp);
 }
 
