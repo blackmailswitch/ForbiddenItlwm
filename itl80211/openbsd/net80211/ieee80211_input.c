@@ -3035,13 +3035,15 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
     ieee80211_vht_negotiate(ic, ni);
     ieee80211_he_negotiate(ic, ni);
 
-    if ((ic->ic_flags & IEEE80211_F_QOS) &&
-        (ni->ni_flags & IEEE80211_NODE_HE) &&
-        IEEE80211_IS_CHAN_6GHZ(ni->ni_chan) &&
-        !(ni->ni_flags & IEEE80211_NODE_QOS)) {
-        ni->ni_flags |= IEEE80211_NODE_QOS;
-        if (ic->ic_updateedca != NULL)
-            (*ic->ic_updateedca)(ic);
+    if ((ni->ni_flags & IEEE80211_NODE_HE) &&
+        IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)) {
+        if (ic->ic_caps & IEEE80211_C_QOS)
+            ic->ic_flags |= IEEE80211_F_QOS;
+        if (!(ni->ni_flags & IEEE80211_NODE_QOS)) {
+            ni->ni_flags |= IEEE80211_NODE_QOS;
+            if (ic->ic_updateedca != NULL)
+                (*ic->ic_updateedca)(ic);
+        }
     }
     
     /* Hop into 11n/11ac/11ax mode after associating to an HT AP in a legacy mode. */
