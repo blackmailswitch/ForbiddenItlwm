@@ -16913,10 +16913,9 @@ iwx_fwdiag_task(void *arg)
         return;
     if (itlFwProbe == 3) {
         const size_t flen = sizeof(struct ieee80211_frame);
-        unsigned int max_chunks = 1;
         mbuf_t m = NULL;
-        int err = mbuf_allocpacket(MBUF_DONTWAIT, flen, &max_chunks, &m);
-        if (err == 0 && m != NULL) {
+        int err = mbuf_getpacket(MBUF_DONTWAIT, &m);
+        if (err == 0 && m != NULL && mbuf_maxlen(m) >= flen) {
             mbuf_setlen(m, flen);
             mbuf_pkthdr_setlen(m, flen);
             struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
