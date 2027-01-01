@@ -16909,28 +16909,16 @@ iwx_fwdiag_task(void *arg)
         itlFwEvent('k', (int)sc->rxq.cur, (int)(csr_int >> 16));
         return;
     }
-    if (ic->ic_state != IEEE80211_S_RUN || ic->ic_bss == NULL)
-        return;
-    if (itlFwProbe == 3) {
-        const size_t flen = sizeof(struct ieee80211_frame);
-        mbuf_t m = NULL;
-        int err = mbuf_getpacket(MBUF_DONTWAIT, &m);
-        if (err == 0 && m != NULL && mbuf_maxlen(m) >= flen) {
-            mbuf_setlen(m, flen);
-            mbuf_pkthdr_setlen(m, flen);
-            struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
-            memset(wh, 0, flen);
-            wh->i_fc[0] = IEEE80211_FC0_VERSION_0 | IEEE80211_FC0_TYPE_DATA | IEEE80211_FC0_SUBTYPE_NODATA;
-            wh->i_fc[1] = IEEE80211_FC1_DIR_TODS;
-            IEEE80211_ADDR_COPY(wh->i_addr1, ic->ic_bss->ni_bssid);
-            IEEE80211_ADDR_COPY(wh->i_addr2, ic->ic_myaddr);
-            IEEE80211_ADDR_COPY(wh->i_addr3, ic->ic_bss->ni_bssid);
-            err = that->iwx_tx(sc, m, ic->ic_bss, EDCA_AC_VO, -1);
-        }
-        (void)that->iwx_power_mac_update_mode(sc, (struct iwx_node *)ic->ic_bss);
-        itlFwEvent('N', err, (int)itlFw.timSet);
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                iwx_fwdiag_task(arg0);
+                return kIOReturnSuccess;
+            }, arg);
         return;
     }
+    if (ic->ic_state != IEEE80211_S_RUN || ic->ic_bss == NULL)
+        return;
     itlFwCam = 1;
     const int e1 = that->iwx_power_update_device(sc);
     const int e2 = that->iwx_power_mac_update_mode(sc, (struct iwx_node *)ic->ic_bss);
@@ -16965,7 +16953,8 @@ iwx_power_build_cmd(struct iwx_softc *sc, struct iwx_node *in,
     cmd->keep_alive_seconds = htole16(keep_alive);
     
     itlDiagLoad();
-    if (ic->ic_opmode != IEEE80211_M_MONITOR && !itlFwCam)
+    const bool is6g = (ni->ni_chan != NULL && IEEE80211_IS_CHAN_6GHZ(ni->ni_chan));
+    if (ic->ic_opmode != IEEE80211_M_MONITOR && !itlFwCam && !is6g)
         cmd->flags = htole16(IWX_POWER_FLAGS_POWER_SAVE_ENA_MSK);
     itlFw.psMac = !!cmd->flags;
     itlFwEvent('P', itlFw.psMac, 1);
@@ -17000,7 +16989,9 @@ iwx_power_update_device(struct iwx_softc *sc)
     struct ieee80211com *ic = &sc->sc_ic;
     
     itlDiagLoad();
-    if (ic->ic_opmode != IEEE80211_M_MONITOR && !itlFwCam)
+    const bool is6g = (ic->ic_bss != NULL && ic->ic_bss->ni_chan != NULL &&
+                       IEEE80211_IS_CHAN_6GHZ(ic->ic_bss->ni_chan));
+    if (ic->ic_opmode != IEEE80211_M_MONITOR && !itlFwCam && !is6g)
         cmd.flags = htole16(IWX_DEVICE_POWER_FLAGS_POWER_SAVE_ENA_MSK);
     itlFw.psDev = !!cmd.flags;
     itlFwEvent('P', itlFw.psDev, 0);
