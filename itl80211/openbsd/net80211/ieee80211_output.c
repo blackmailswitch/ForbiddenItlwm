@@ -643,8 +643,10 @@ fallback:
         struct ieee80211_tx_ba *ba;
         tid = ieee80211_classify(ic, m);
         ba = &ni->ni_tx_ba[tid];
-        /* We use QoS data frames for aggregation only. */
-        if (ba->ba_state != IEEE80211_BA_AGREED) {
+        /* We use QoS data frames for aggregation only, except on 6 GHz (802.11ax mandates QoS Data). */
+        if (ba->ba_state != IEEE80211_BA_AGREED &&
+            !(ni->ni_chan != NULL && ni->ni_chan != IEEE80211_CHAN_ANYC &&
+              IEEE80211_IS_CHAN_6GHZ(ni->ni_chan))) {
             hdrlen = sizeof(struct ieee80211_frame);
             addqos = 0;
             if ((ic->ic_caps & IEEE80211_C_TX_AMPDU_SETUP_IN_RS) == 0 &&

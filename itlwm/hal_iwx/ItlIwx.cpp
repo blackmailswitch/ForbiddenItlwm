@@ -16793,7 +16793,7 @@ void itlFwIrqText(char *buf, size_t size)
 // data came back (R).
 void itlFwWatchTick()
 {
-    static uint32_t prevData, prevMgmt, prevTx, prevTimSet, quiet, txInQuiet;
+    static uint32_t prevData, prevMgmt, prevTx, quiet, txInQuiet;
     static bool stalled, probed;
     struct iwx_softc *sc = itlFwSc;
     itlDiagLoad();
@@ -16844,15 +16844,6 @@ void itlFwWatchTick()
     ++quiet;
     if (txNow)
         ++txInQuiet;
-    const bool is6g = (ic->ic_bss != NULL && ic->ic_bss->ni_chan != NULL &&
-                       IEEE80211_IS_CHAN_6GHZ(ic->ic_bss->ni_chan));
-    const bool timPending = (itlFw.timSet != prevTimSet);
-    prevTimSet = itlFw.timSet;
-    if (is6g && quiet >= 2 && timPending) {
-        itlFwProbe = 3;
-        ItlIwx *that = container_of(sc, ItlIwx, com);
-        that->iwx_add_task(sc, systq, &sc->fwdiag_task);
-    }
     if (!stalled && quiet >= 6 && txInQuiet >= 3) {
         stalled = true;
         ++itlFw.stalls;
@@ -16928,26 +16919,6 @@ iwx_fwdiag_task(void *arg)
     }
     if (ic->ic_state != IEEE80211_S_RUN || ic->ic_bss == NULL)
         return;
-    if (itlFwProbe == 3) {
-        itlFwProbe = 0;
-        const size_t flen = 64;
-        mbuf_t m = NULL;
-        int err = mbuf_getpacket(MBUF_DONTWAIT, &m);
-        if (err == 0 && m != NULL && mbuf_maxlen(m) >= flen) {
-            mbuf_setlen(m, flen);
-            mbuf_pkthdr_setlen(m, flen);
-            struct ieee80211_qosframe *qwh = mtod(m, struct ieee80211_qosframe *);
-            memset(qwh, 0, flen);
-            qwh->i_fc[0] = IEEE80211_FC0_VERSION_0 | IEEE80211_FC0_TYPE_DATA | IEEE80211_FC0_SUBTYPE_QOS;
-            qwh->i_fc[1] = IEEE80211_FC1_DIR_TODS;
-            IEEE80211_ADDR_COPY(qwh->i_addr1, ic->ic_bss->ni_bssid);
-            IEEE80211_ADDR_COPY(qwh->i_addr2, ic->ic_myaddr);
-            IEEE80211_ADDR_COPY(qwh->i_addr3, ic->ic_bss->ni_bssid);
-            err = that->iwx_tx(sc, m, ic->ic_bss, EDCA_AC_BE, -1);
-        }
-        itlFwEvent('Q', err, (int)itlFw.timSet);
-        return;
-    }
     itlFwCam = 1;
     const int e1 = that->iwx_power_update_device(sc);
     const int e2 = that->iwx_power_mac_update_mode(sc, (struct iwx_node *)ic->ic_bss);
