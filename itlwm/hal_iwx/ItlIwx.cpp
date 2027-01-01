@@ -16930,7 +16930,7 @@ iwx_fwdiag_task(void *arg)
         return;
     if (itlFwProbe == 3) {
         itlFwProbe = 0;
-        const size_t flen = sizeof(struct ieee80211_qosframe);
+        const size_t flen = 64;
         mbuf_t m = NULL;
         int err = mbuf_getpacket(MBUF_DONTWAIT, &m);
         if (err == 0 && m != NULL && mbuf_maxlen(m) >= flen) {
@@ -16938,12 +16938,12 @@ iwx_fwdiag_task(void *arg)
             mbuf_pkthdr_setlen(m, flen);
             struct ieee80211_qosframe *qwh = mtod(m, struct ieee80211_qosframe *);
             memset(qwh, 0, flen);
-            qwh->i_fc[0] = IEEE80211_FC0_VERSION_0 | IEEE80211_FC0_TYPE_DATA | (IEEE80211_FC0_SUBTYPE_QOS | IEEE80211_FC0_SUBTYPE_NODATA);
+            qwh->i_fc[0] = IEEE80211_FC0_VERSION_0 | IEEE80211_FC0_TYPE_DATA | IEEE80211_FC0_SUBTYPE_QOS;
             qwh->i_fc[1] = IEEE80211_FC1_DIR_TODS;
             IEEE80211_ADDR_COPY(qwh->i_addr1, ic->ic_bss->ni_bssid);
             IEEE80211_ADDR_COPY(qwh->i_addr2, ic->ic_myaddr);
             IEEE80211_ADDR_COPY(qwh->i_addr3, ic->ic_bss->ni_bssid);
-            err = that->iwx_tx(sc, m, ic->ic_bss, EDCA_AC_VO, -1);
+            err = that->iwx_tx(sc, m, ic->ic_bss, EDCA_AC_BE, -1);
         }
         itlFwEvent('Q', err, (int)itlFw.timSet);
         return;
