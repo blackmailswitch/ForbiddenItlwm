@@ -16912,10 +16912,11 @@ iwx_fwdiag_task(void *arg)
     if (ic->ic_state != IEEE80211_S_RUN || ic->ic_bss == NULL)
         return;
     if (itlFwProbe == 3) {
+        const size_t flen = sizeof(struct ieee80211_frame);
+        unsigned int max_chunks = 1;
         mbuf_t m = NULL;
-        int err = mbuf_gethdr(MBUF_DONTWAIT, MT_DATA, &m);
+        int err = mbuf_allocpacket(MBUF_DONTWAIT, flen, &max_chunks, &m);
         if (err == 0 && m != NULL) {
-            const size_t flen = sizeof(struct ieee80211_frame);
             mbuf_setlen(m, flen);
             mbuf_pkthdr_setlen(m, flen);
             struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
