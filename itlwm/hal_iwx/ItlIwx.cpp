@@ -16849,9 +16849,9 @@ void itlFwWatchTick()
         ++itlFw.stalls;
         itlFw.stallSec = itlFwSec;
         itlFwEvent('S', (int)quiet, (int)itlFw.timSet);
-        if ((itlDiagMask & 2) && (!probed || (quiet % 6) == 0)) {
+        if ((itlDiagMask & 2) && !probed && !itlFwCam) {
             probed = true;
-            itlFwProbe = itlFwCam ? 3 : 1;
+            itlFwProbe = 1;
             ItlIwx *that = container_of(sc, ItlIwx, com);
             that->iwx_add_task(sc, systq, &sc->fwdiag_task);
         }
@@ -16889,12 +16889,6 @@ iwx_fwdiag_task(void *arg)
         if (hw != cur)
             ++itlFw.pokesWithWork;
         IWX_WRITE(sc, IWX_CSR_INT_MASK, 0);
-        if ((sc->sc_flags & IWX_FLAG_USE_ICT) && sc->ict_dma.vaddr != NULL) {
-            uint32_t *ict = (uint32_t *)sc->ict_dma.vaddr;
-            for (int j = 0; j < IWX_ICT_COUNT; j++)
-                ict[j] = 0;
-            sc->ict_cur = 0;
-        }
         const uint32_t csr_int = IWX_READ(sc, IWX_CSR_INT);
         IWX_WRITE(sc, IWX_CSR_INT, 0xffffffff);
         IWX_WRITE(sc, IWX_CSR_FH_INT_STATUS, IWX_CSR_FH_INT_RX_MASK | IWX_CSR_FH_INT_TX_MASK);
@@ -16907,14 +16901,6 @@ iwx_fwdiag_task(void *arg)
             that->iwx_restore_interrupts(sc);
         }
         itlFwEvent('k', (int)sc->rxq.cur, (int)(csr_int >> 16));
-        return;
-    }
-    if (!that->getMainWorkLoop()->inGate()) {
-        that->getMainCommandGate()->runAction(
-            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
-                iwx_fwdiag_task(arg0);
-                return kIOReturnSuccess;
-            }, arg);
         return;
     }
     if (ic->ic_state != IEEE80211_S_RUN || ic->ic_bss == NULL)
@@ -18790,8 +18776,7 @@ iwx_mac_ctxt_cmd_common(struct iwx_softc *sc, struct iwx_node *in,
         
         cmd->qos_flags |= htole32(IWX_MAC_QOS_FLG_TGN);
     } else if (ni->ni_flags & IEEE80211_NODE_HE) {
-        cmd->qos_flags |= htole32(IWX_MAC_QOS_FLG_TGN);
-    } else if (ni->ni_flags & IEEE80211_NODE_HE) {
+        /* 6 GHz HE nodes carry no HT IE, but the firmware still needs TGN. */
         cmd->qos_flags |= htole32(IWX_MAC_QOS_FLG_TGN);
     }
     if (ic->ic_flags & IEEE80211_F_USEPROT)
